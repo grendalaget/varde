@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -39,6 +40,11 @@ func NewHandler(s *Server, spa http.Handler) http.Handler {
 				writeErr(w, statusFor(ae.code), ae.code, ae.msg, details)
 				return
 			}
+			log := s.Log
+			if log == nil {
+				log = slog.Default()
+			}
+			log.ErrorContext(r.Context(), "API request failed", "method", r.Method, "path", r.URL.Path, "error", err)
 			writeErr(w, http.StatusInternalServerError, gen.Internal, "internal error", nil)
 		},
 	})

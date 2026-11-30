@@ -9,6 +9,8 @@ primary_region = "arn" # Stockholm — closest to the core users (Norway)
 [env]
   VARDE_LISTEN = ":8081"          # app port; litefs proxy (8080) fronts it
   VARDE_DB = "sqlite:///litefs/varde.db"
+  # The FUSE mount only holds SQLite files; plugin data stays on the machine's volume.
+  VARDE_DATA_DIR = "/var/lib/litefs/varde-cp"
   VARDE_PUBLIC_URL = "https://cp.varde.games"
   VARDE_SIGNUP = "invite"
   # Hosted mode: trust varde.games federation tokens on /v1/auth/external.

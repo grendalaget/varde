@@ -1,13 +1,19 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
+	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/grendalaget/varde/apps/controlplane/internal/api"
+	"github.com/grendalaget/varde/apps/controlplane/internal/api/gen"
 	"github.com/grendalaget/varde/apps/controlplane/internal/enroll"
 	"github.com/grendalaget/varde/apps/controlplane/internal/plugins"
 	"github.com/grendalaget/varde/apps/controlplane/internal/store"
@@ -28,17 +34,18 @@ func (emptyPluginManager) Update(context.Context, string) (store.InstalledPlugin
 func (emptyPluginManager) Uninstall(context.Context, string) error { return nil }
 
 type pluginListManager struct {
-	entries []plugins.CatalogEntry
-	rows    []store.InstalledPlugin
-	updated store.InstalledPlugin
+	entries    []plugins.CatalogEntry
+	rows       []store.InstalledPlugin
+	updated    store.InstalledPlugin
+	installErr error
 }
 
 func (m pluginListManager) Catalog() []plugins.CatalogEntry { return m.entries }
 func (m pluginListManager) Installed(context.Context) ([]store.InstalledPlugin, error) {
 	return m.rows, nil
 }
-func (pluginListManager) Install(context.Context, string) (store.InstalledPlugin, error) {
-	return store.InstalledPlugin{}, nil
+func (m pluginListManager) Install(context.Context, string) (store.InstalledPlugin, error) {
+	return store.InstalledPlugin{}, m.installErr
 }
 func (m pluginListManager) Update(context.Context, string) (store.InstalledPlugin, error) {
 	return m.updated, nil
@@ -103,6 +110,37 @@ func TestAdminPluginListIncludesUpgradeError(t *testing.T) {
 		plugin["installed_version"] != "1.0" ||
 		plugin["update_available"] != true {
 		t.Fatalf("admin plugin update state = %v, want the installed version, running with update available and upgrade error", plugin)
+	}
+}
+
+func TestAdminInstallPluginLogsInternalError(t *testing.T) {
+	e := newEnv(t)
+	var logs bytes.Buffer
+	e.srv.Log = slog.New(slog.NewJSONHandler(&logs, nil))
+	e.srv.PluginManager = pluginListManager{installErr: errors.New("create plugin directory: operation not permitted")}
+
+	const path = "/v1/admin/plugins/test-plugin/install"
+	request := httptest.NewRequest(http.MethodPost, path, nil)
+	request.Header.Set("Authorization", "Bearer "+e.token)
+	response := httptest.NewRecorder()
+	api.NewHandler(e.srv, nil).ServeHTTP(response, request)
+	if response.Code != http.StatusInternalServerError {
+		t.Fatalf("admin plugin install = %d %s", response.Code, response.Body)
+	}
+	var body gen.Error
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Code != gen.Internal || body.Message != "internal error" || body.Details != nil {
+		t.Fatalf("admin plugin install response exposed internal details: %s", response.Body)
+	}
+	var logged map[string]any
+	if err := json.Unmarshal(logs.Bytes(), &logged); err != nil {
+		t.Fatalf("decode log %q: %v", &logs, err)
+	}
+	if logged["level"] != "ERROR" || logged["method"] != http.MethodPost || logged["path"] != path ||
+		logged["error"] != "install plugin: create plugin directory: operation not permitted" {
+		t.Fatalf("admin plugin install log = %v, want error with method, path, and cause", logged)
 	}
 }
 
