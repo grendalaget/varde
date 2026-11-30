@@ -2159,6 +2159,8 @@ components:
     ServerSummary:
       type: object
       properties:
+        low_memory_warning:
+          $ref: "#/components/schemas/LowMemoryWarning"
         hosting_on:
           type: object
           nullable: true
@@ -2189,6 +2191,14 @@ components:
         only_on_one_machine: { type: boolean }
         address: { type: string, example: "127.77.12.34:25565" }
         join_code: { type: string, nullable: true }
+    LowMemoryWarning:
+      type: object
+      description: A RAM shortfall reported by the machine when the current execution was assigned.
+      required: [node_name, available_mb, recommended_mb]
+      properties:
+        node_name: { type: string }
+        available_mb: { type: integer, format: int64 }
+        recommended_mb: { type: integer, format: int64 }
     SaveHolder:
       type: object
       required: [node_id, name, anchor, online]

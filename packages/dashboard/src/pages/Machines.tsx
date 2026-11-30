@@ -17,7 +17,7 @@ import { Icon } from "../components/icons";
 import { Ember } from "../components/Logo";
 import { useLoad } from "../lib/data";
 import { useOnEvent } from "../lib/events";
-import { bytes, rtt, timeAgo } from "../lib/format";
+import { bytes, ramAmount, rtt, timeAgo } from "../lib/format";
 import { navigate } from "../lib/router";
 import { canAdmin, useSession, useThisNode } from "../lib/session";
 
@@ -174,6 +174,8 @@ function MachineRow({
 
   const caps = n.capabilities;
   const live = n.liveness ?? (n.online ? "online" : "offline");
+  const availableRam =
+    live === "online" ? caps?.memory_available_mb : undefined;
   return (
     <article>
       <div className="flex flex-wrap items-center gap-4 px-4 py-3">
@@ -229,6 +231,9 @@ function MachineRow({
                 : `Last seen ${timeAgo(n.last_seen_at)}`}
               {" · "}
               {n.os}/{n.arch}
+              {availableRam !== undefined && availableRam >= 0
+                ? ` · ${ramAmount(availableRam)} RAM available`
+                : ""}
               {caps?.memory_total_mb
                 ? ` · ${Math.round(caps.memory_total_mb / 1024)} GB RAM`
                 : ""}

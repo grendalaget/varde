@@ -242,12 +242,13 @@ start.
 input ⇒ same output; ties broken by `node_id`. Reasons are stored in `placement_json` and shown as "Why".
 
 Hard constraints: node online, `admin_state=active`, `hosting_enabled`, driver available for `game_id`, OS/arch
-supported by the game catalog entry, `memory_available ≥ required` and within `max_memory_mb`, disk free ≥ snapshot
+supported by the game catalog entry, game memory target within the configured `max_memory_mb`, disk free ≥ snapshot
 size × 2 + deployment size, required runtime available.
 
 Weights: restore snapshot already local +100 · deployment cached +30 · anchor (always-on) +80 · preferred node +60 ·
 user priority (0–100) ×0.5 · uptime ≥ 24 h +20 · direct paths to ≥ half the online peers +20 · user active (gaming)
-−40 · disk free < 10 % −50 · on battery −500.
+−40 · reported available RAM below the catalog recommendation −100 · disk free < 10 % −50 · on battery −500.
+The scheduler records the selected machine's RAM shortfall at placement and the dashboard shows it as a warning.
 
 ## Events & SSE
 

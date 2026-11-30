@@ -28,6 +28,7 @@ import {
   withServerName,
 } from "../lib/games";
 import { configDefaults } from "../lib/config-defaults";
+import { ramAmount } from "../lib/format";
 import { ConfigInput } from "../components/ConfigInput";
 import { ControlSelect } from "../components/ControlSelect";
 import { isWideField } from "../lib/configField";
@@ -39,9 +40,9 @@ import {
   mapName,
 } from "../lib/cs2";
 
-function needs(g?: Game) {
+function resources(g?: Game) {
   if (!g) return "";
-  const ram = `${Math.round((g.min_memory_mb / 1024) * 10) / 10} GB RAM`;
+  const ram = `${Math.round((g.min_memory_mb / 1024) * 10) / 10} GB RAM recommended`;
   // min_disk_mb is decimal MB (the scheduler counts 1 MB = 10^6 bytes)
   return g.min_disk_mb
     ? `${ram} · ${Math.round(g.min_disk_mb / 1000)} GB disk`
@@ -95,9 +96,7 @@ export default function NewServer() {
   const starting = startNow && canStart;
   const host = hosts.find((n) => n.id === preferred);
   const readiness = (n: (typeof hosts)[number]) =>
-    game
-      ? hostReadiness(n, game.steam_app, game.min_disk_mb, game.min_memory_mb)
-      : null;
+    game ? hostReadiness(n, game.steam_app, game.min_disk_mb) : null;
   const hostNote = host ? readiness(host) : null;
 
   async function submit(e: React.FormEvent) {
@@ -246,6 +245,9 @@ export default function NewServer() {
               />
               {hosts.map((n) => {
                 const r = readiness(n);
+                const availableRam = n.online
+                  ? n.capabilities?.memory_available_mb
+                  : undefined;
                 return (
                   <ChoiceCard
                     key={n.id}
@@ -262,6 +264,16 @@ export default function NewServer() {
                             · {r.note}
                           </span>
                         )}
+                        {game &&
+                          availableRam !== undefined &&
+                          availableRam >= 0 &&
+                          availableRam < game.min_memory_mb && (
+                            <span className="text-warning">
+                              {" "}
+                              · {ramAmount(availableRam)} RAM available,{" "}
+                              {ramAmount(game.min_memory_mb)} recommended
+                            </span>
+                          )}
                       </>
                     }
                   />
@@ -287,7 +299,7 @@ export default function NewServer() {
               </div>
               <dl className="space-y-2 text-sm">
                 <Row label="Runs on" value={host?.name ?? "Any machine"} />
-                <Row label="Needs" value={needs(game)} />
+                <Row label="Resources" value={resources(game)} />
               </dl>
               {game?.steam_app && (
                 <p className="text-xs text-muted">
@@ -571,7 +583,9 @@ function GameTile({
           <span className="block font-semibold leading-snug text-foreground">
             {g.name}
           </span>
-          <span className="mt-0.5 block text-xs text-muted">{needs(g)}</span>
+          <span className="mt-0.5 block text-xs text-muted">
+            {resources(g)}
+          </span>
         </span>
         <Check on={selected} />
       </span>

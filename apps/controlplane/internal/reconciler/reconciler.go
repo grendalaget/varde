@@ -674,6 +674,10 @@ func (r *Reconciler) activateWith(ctx context.Context, srv *store.Server, recove
 	leaseTTL := r.Timings.ForProfile(targetNode.LeaseProfile).LeaseTTLMs
 
 	// --- lease + execution in one transaction ---
+	placement := map[string]any{"score": dec.Score, "reasons": dec.Reasons}
+	if dec.LowMemoryWarning != nil {
+		placement["low_memory_warning"] = dec.LowMemoryWarning
+	}
 	exec := &store.Execution{
 		ID:             ids.Must(ids.Execution),
 		ServerID:       srv.ID,
@@ -682,7 +686,7 @@ func (r *Reconciler) activateWith(ctx context.Context, srv *store.Server, recove
 		State:          "preparing",
 		Action:         "run",
 		LeaseExpiresAt: now + leaseTTL + r.Timings.StartGraceMs,
-		PlacementJSON:  mustJSON(map[string]any{"score": dec.Score, "reasons": dec.Reasons}),
+		PlacementJSON:  mustJSON(placement),
 		CreatedAt:      now,
 	}
 	if restore != nil {
@@ -851,7 +855,7 @@ func (r *Reconciler) nodeView(ctx context.Context, n *store.Node, restore *store
 			Runtimes          []string `json:"runtimes"`
 			CachedDeployments []string `json:"cached_deployments"`
 			SteamApps         []int64  `json:"steam_apps"`
-			MemoryAvailableMB int64    `json:"memory_available_mb"`
+			MemoryAvailableMB *int64   `json:"memory_available_mb"`
 			DiskFreeBytes     int64    `json:"disk_free_bytes"`
 			OnBattery         bool     `json:"on_battery"`
 			UserActive        bool     `json:"user_active"`

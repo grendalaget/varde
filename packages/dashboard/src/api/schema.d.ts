@@ -1456,6 +1456,7 @@ export interface components {
         /** @enum {string} */
         ObservedState: "stopped" | "starting" | "running" | "stopping" | "recovering" | "migrating" | "failed";
         ServerSummary: {
+            low_memory_warning?: components["schemas"]["LowMemoryWarning"];
             hosting_on?: {
                 node_id: string;
                 name: string;
@@ -1476,6 +1477,14 @@ export interface components {
             /** @example 127.77.12.34:25565 */
             address?: string;
             join_code?: string | null;
+        };
+        /** @description A RAM shortfall reported by the machine when the current execution was assigned. */
+        LowMemoryWarning: {
+            node_name: string;
+            /** Format: int64 */
+            available_mb: number;
+            /** Format: int64 */
+            recommended_mb: number;
         };
         SaveHolder: {
             node_id: string;

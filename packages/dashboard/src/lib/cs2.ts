@@ -130,15 +130,9 @@ export function hostReadiness(
   n: Node,
   steamApp: number | undefined,
   minDiskMb: number | undefined,
-  minMemoryMb: number,
 ): { ok: boolean; installed?: boolean; note: string } | null {
   const caps = n.capabilities;
   if (!caps) return null;
-  if (caps.memory_total_mb && caps.memory_total_mb < minMemoryMb)
-    return {
-      ok: false,
-      note: `Has ${Math.round(caps.memory_total_mb / 1024)} GB RAM; needs ${Math.round(minMemoryMb / 1024)} GB`,
-    };
   if (steamApp && caps.steam_apps?.includes(steamApp))
     return { ok: true, installed: true, note: "Game already installed" };
   if (minDiskMb && caps.disk_free_bytes !== undefined) {

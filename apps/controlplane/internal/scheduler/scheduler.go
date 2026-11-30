@@ -46,7 +46,7 @@ type NodeView struct {
 	Runtimes          []string
 	CachedDeployments []string
 	SteamApps         []int64
-	MemoryAvailableMB int64
+	MemoryAvailableMB *int64 // nil when the agent hasn't reported available RAM
 	MaxMemoryMB       *int64
 	DiskFreeBytes     int64
 	DiskTotalBytes    int64 // 0 = unknown (skip the <10% penalty)
@@ -67,9 +67,17 @@ type SnapView struct {
 
 // Decision is the placement result.
 type Decision struct {
-	NodeID  string
-	Score   float64
-	Reasons []string
+	NodeID           string
+	Score            float64
+	Reasons          []string
+	LowMemoryWarning *LowMemoryWarning
+}
+
+// LowMemoryWarning records the selected machine's available RAM at placement.
+type LowMemoryWarning struct {
+	NodeName      string `json:"node_name"`
+	AvailableMB   int64  `json:"available_mb"`
+	RecommendedMB int64  `json:"recommended_mb"`
 }
 
 // Error is why placement failed; Reasons are user-visible.
@@ -88,7 +96,7 @@ func ExclusionReason(game GameView, node NodeView) string {
 	return ""
 }
 
-// Place picks the node for a server. recovery=false means normal start.
+// Place picks the node for a server.
 // Deterministic: candidates sorted by node_id, equal scores keep node_id
 // order, so ties always resolve to the lexicographically smaller node_id.
 func Place(srv ServerView, game GameView, nodes []NodeView, snap SnapView) (*Decision, error) {
@@ -132,12 +140,11 @@ func Place(srv ServerView, game GameView, nodes []NodeView, snap SnapView) (*Dec
 			reasons = append(reasons, who+": unsupported arch "+n.Arch)
 			continue
 		}
-		if n.MemoryAvailableMB < game.MinMemoryMB {
-			reasons = append(reasons, who+": insufficient memory")
-			continue
-		}
 		if n.MaxMemoryMB != nil && game.MinMemoryMB > *n.MaxMemoryMB {
-			reasons = append(reasons, who+": over max_memory_mb")
+			reasons = append(reasons, fmt.Sprintf(
+				"%s: the game recommends %d MB RAM, above this machine's %d MB hosting limit",
+				who, game.MinMemoryMB, *n.MaxMemoryMB,
+			))
 			continue
 		}
 		installed := game.SteamApp != 0 && slices.Contains(n.SteamApps, game.SteamApp)
@@ -197,6 +204,13 @@ func Place(srv ServerView, game GameView, nodes []NodeView, snap SnapView) (*Dec
 		if n.UserActive {
 			add(-40, "user active (gaming)")
 		}
+		var lowMemory *LowMemoryWarning
+		if available := n.MemoryAvailableMB; available != nil && *available >= 0 && *available < game.MinMemoryMB {
+			add(-100, "low available RAM")
+			lowMemory = &LowMemoryWarning{
+				NodeName: who, AvailableMB: *available, RecommendedMB: game.MinMemoryMB,
+			}
+		}
 		if n.DiskTotalBytes > 0 && n.DiskFreeBytes*10 < n.DiskTotalBytes {
 			add(-50, "disk free < 10%")
 		}
@@ -205,7 +219,7 @@ func Place(srv ServerView, game GameView, nodes []NodeView, snap SnapView) (*Dec
 		}
 
 		if best == nil || score > best.Score {
-			best = &Decision{NodeID: n.ID, Score: score, Reasons: rsn}
+			best = &Decision{NodeID: n.ID, Score: score, Reasons: rsn, LowMemoryWarning: lowMemory}
 		}
 	}
 
