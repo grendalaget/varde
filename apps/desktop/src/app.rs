@@ -163,18 +163,18 @@ pub fn run() {
     let relink = launch.relink;
     #[cfg(windows)]
     if relink {
-        // UIPI blocks the shared-profile browser handshake: a medium-IL
-        // WebView2 browser already running as the tray can't reply to this
-        // high-IL client, and the window fails to build. Give the elevated
-        // instance its own user data folder.
-        // safe here: called before any threads or webviews exist
-        std::env::set_var(
-            "WEBVIEW2_USER_DATA_FOLDER",
-            logs_dir()
-                .parent()
-                .unwrap_or(std::path::Path::new(r"C:\ProgramData\Varde"))
-                .join("EBWebView-admin"),
-        );
+        // The elevated instance cannot share the tray's WebView2 browser,
+        // and its own browser process needs a directory it can write as
+        // the signed-in Windows user.
+        match windows_webview::Profile::Relink.create() {
+            Ok(dir) => std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", dir),
+            Err(err) => {
+                message_box(&format!(
+                    "Varde couldn't prepare the re-link window.\n\n{err:#}"
+                ));
+                return;
+            }
+        }
     }
     // First launch from a drag-installed .app: there was no installer to
     // register the service or the login item, so the app does it itself.

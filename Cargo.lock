@@ -5933,6 +5933,7 @@ dependencies = [
  "tokio",
  "window-vibrancy",
  "windows",
+ "windows-webview",
  "winreg",
  "zip",
 ]
@@ -5965,6 +5966,7 @@ dependencies = [
  "window-vibrancy",
  "windows-service",
  "windows-sys 0.61.2",
+ "windows-webview",
  "winreg",
 ]
 
@@ -6593,6 +6595,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4060a1da109b9d0326b7262c8e12c84df67cc0dbc9e33cf49e01ccc2eb63631"
 dependencies = [
  "windows-link",
+]
+
+[[package]]
+name = "windows-webview"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "windows",
 ]
 
 [[package]]
