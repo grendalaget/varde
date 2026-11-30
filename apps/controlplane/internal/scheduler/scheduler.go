@@ -80,6 +80,17 @@ type LowMemoryWarning struct {
 	RecommendedMB int64  `json:"recommended_mb"`
 }
 
+// LowMemoryWarning reports a shortfall when the node has a valid RAM reading.
+func (n NodeView) LowMemoryWarning(recommendedMB int64) *LowMemoryWarning {
+	available := n.MemoryAvailableMB
+	if available == nil || *available < 0 || *available >= recommendedMB {
+		return nil
+	}
+	return &LowMemoryWarning{
+		NodeName: cmp.Or(n.Name, n.ID), AvailableMB: *available, RecommendedMB: recommendedMB,
+	}
+}
+
 // Error is why placement failed; Reasons are user-visible.
 type Error struct {
 	Reasons []string
@@ -204,12 +215,9 @@ func Place(srv ServerView, game GameView, nodes []NodeView, snap SnapView) (*Dec
 		if n.UserActive {
 			add(-40, "user active (gaming)")
 		}
-		var lowMemory *LowMemoryWarning
-		if available := n.MemoryAvailableMB; available != nil && *available >= 0 && *available < game.MinMemoryMB {
+		lowMemory := n.LowMemoryWarning(game.MinMemoryMB)
+		if lowMemory != nil {
 			add(-100, "low available RAM")
-			lowMemory = &LowMemoryWarning{
-				NodeName: who, AvailableMB: *available, RecommendedMB: game.MinMemoryMB,
-			}
 		}
 		if n.DiskTotalBytes > 0 && n.DiskFreeBytes*10 < n.DiskTotalBytes {
 			add(-50, "disk free < 10%")

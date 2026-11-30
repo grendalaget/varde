@@ -18,6 +18,7 @@ import (
 
 	"github.com/grendalaget/varde/go/ids"
 
+	"github.com/grendalaget/varde/apps/controlplane/internal/catalog"
 	"github.com/grendalaget/varde/apps/controlplane/internal/scheduler"
 	"github.com/grendalaget/varde/apps/controlplane/internal/store"
 )
@@ -1131,6 +1132,13 @@ func (r *Reconciler) activateMigration(ctx context.Context, srv *store.Server, m
 	if warm {
 		role = "incoming"
 	}
+	placement := map[string]any{"reasons": []string{"migration to " + m.ToNodeID}}
+	if game := catalog.Get(srv.GameID); game != nil {
+		target := r.nodeView(ctx, targetNode, nil, nil)
+		if warning := target.LowMemoryWarning(game.MinMemoryMB); warning != nil {
+			placement["low_memory_warning"] = warning
+		}
+	}
 	exec := &store.Execution{
 		ID:                ids.Must(ids.Execution),
 		ServerID:          srv.ID,
@@ -1140,7 +1148,7 @@ func (r *Reconciler) activateMigration(ctx context.Context, srv *store.Server, m
 		Action:            "run",
 		LeaseExpiresAt:    now + leaseTTL + r.Timings.StartGraceMs,
 		RestoreSnapshotID: m.FinalSnapshotID,
-		PlacementJSON:     mustJSON(map[string]any{"reasons": []string{"migration to " + m.ToNodeID}}),
+		PlacementJSON:     mustJSON(placement),
 		CreatedAt:         now,
 		Role:              role,
 	}
