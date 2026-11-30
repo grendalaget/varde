@@ -35,6 +35,7 @@ tracing = { workspace = true }
 tonic = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+windows-webview = { path = "../../crates/windows-webview" }
 windows-service = "0.8"
 window-vibrancy = "0.8"
 winreg = "0.55"

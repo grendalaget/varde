@@ -12,6 +12,7 @@ members = [
     "crates/executor-native",
     "crates/cp-api",
     "crates/crash-report",
+    "crates/windows-webview",
     "crates/runtimes",
     "games/testgame",
     "games/minecraft",

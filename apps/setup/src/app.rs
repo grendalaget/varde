@@ -212,12 +212,11 @@ fn exit_app(app: AppHandle, state: tauri::State<Shared>, launch: bool) -> Result
 }
 
 pub fn run(args: Args, instdir: PathBuf, mode: Mode) {
-    // A dedicated webview profile the signed-in user can write — WebView2
-    // runs its browser unelevated as that user. See setup_webview_profile.
+    // Use a dedicated webview profile the signed-in user can write.
     // Earlier versions kept it in %ProgramData%\Varde\WebView2-Setup, which
     // broke as soon as an install had locked that tree down.
     let _ = std::fs::remove_dir_all(crate::win::data_dir().join("WebView2-Setup"));
-    match crate::win::setup_webview_profile() {
+    match windows_webview::Profile::Setup.create() {
         Ok(wv) => std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &wv),
         Err(e) => eprintln!("webview profile: {e:#}"),
     }
