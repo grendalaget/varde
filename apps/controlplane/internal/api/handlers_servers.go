@@ -155,16 +155,24 @@ func (s *Server) serverView(ctx context.Context, srv *store.Server) (gen.Server,
 		}
 	}
 
-	// summary: hosting_on
-	if e, err := s.Store.ActiveExecution(ctx, srv.ID); err == nil && e.State == "running" {
-		if n, err := s.Store.GetNode(ctx, e.NodeID); err == nil {
-			v.Summary.HostingOn = &struct {
-				Name   string `json:"name"`
-				NodeId string `json:"node_id"`
-			}{Name: n.Name, NodeId: n.ID}
+	// summary: placement and current host
+	if e, err := s.Store.ActiveExecution(ctx, srv.ID); err == nil {
+		var placement struct {
+			LowMemoryWarning *gen.LowMemoryWarning `json:"low_memory_warning"`
 		}
-		if crossplay {
-			v.Summary.JoinCode, _ = s.Store.ExecutionJoinCode(ctx, e.ID)
+		if json.Unmarshal([]byte(e.PlacementJSON), &placement) == nil {
+			v.Summary.LowMemoryWarning = placement.LowMemoryWarning
+		}
+		if e.State == "running" {
+			if n, err := s.Store.GetNode(ctx, e.NodeID); err == nil {
+				v.Summary.HostingOn = &struct {
+					Name   string `json:"name"`
+					NodeId string `json:"node_id"`
+				}{Name: n.Name, NodeId: n.ID}
+			}
+			if crossplay {
+				v.Summary.JoinCode, _ = s.Store.ExecutionJoinCode(ctx, e.ID)
+			}
 		}
 	}
 

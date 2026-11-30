@@ -22,6 +22,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 
 	"github.com/grendalaget/varde/apps/controlplane/internal/api"
+	"github.com/grendalaget/varde/apps/controlplane/internal/api/gen"
 	"github.com/grendalaget/varde/apps/controlplane/internal/auth"
 	"github.com/grendalaget/varde/apps/controlplane/internal/enroll"
 	"github.com/grendalaget/varde/apps/controlplane/internal/reconciler"
@@ -975,6 +976,40 @@ func TestStartRunStopLifecycle(t *testing.T) {
 	}
 	if e.observed(srv) != "stopped" {
 		t.Fatalf("observed=%s", e.observed(srv))
+	}
+}
+
+func TestStartCS2WithLowAvailableMemory(t *testing.T) {
+	e := newEnv(t)
+	a := e.newAgent("DESKTOP")
+	c := caps()
+	c["memory_total_mb"] = 32768
+	c["memory_available_mb"] = 1536
+	c["steam_apps"] = []int{730}
+	_, heartbeat := a.heartbeatCaps(nil, c)
+	e.mustOK(heartbeat)
+
+	srv := e.createServer("cs2", "CS2 server", map[string]any{
+		"config": map[string]any{"server_name": "CS2 server"},
+	})
+	path := "/v1/servers/" + srv
+	start := e.do("POST", path+"/start", nil, e.token)
+	loaded := e.do("GET", path, nil, e.token)
+	for _, r := range []apiResp{start, loaded} {
+		e.mustOK(r)
+		var result gen.Server
+		if err := json.Unmarshal(r.Raw, &result); err != nil {
+			t.Fatal(err)
+		}
+		warning := result.Summary.LowMemoryWarning
+		if warning == nil || warning.NodeName != "DESKTOP" || warning.AvailableMb != 1536 || warning.RecommendedMb != 4096 {
+			t.Fatalf("placement warning = %+v, response: %s", warning, r.Raw)
+		}
+	}
+
+	d, _ := a.heartbeatCaps(nil, c)
+	if len(d.Executions) != 1 || d.Executions[0].ServerID != srv || d.Executions[0].Action != "run" {
+		t.Fatalf("expected a run directive for %s: %+v", srv, d.Executions)
 	}
 }
 

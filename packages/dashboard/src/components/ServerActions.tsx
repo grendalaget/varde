@@ -1,9 +1,10 @@
 import { useId, useRef, useState } from "react";
 import { api, errorMessage, type Server } from "../api/client";
+import { ramAmount } from "../lib/format";
 import { usePlatform } from "../lib/platform";
 import { navigate } from "../lib/router";
 import { canAdmin, useSession, useThisNode } from "../lib/session";
-import { Button, cx, ErrorNote } from "./ui";
+import { Button, cx, ErrorNote, WarnNote } from "./ui";
 
 export function ServerActions({
   s,
@@ -28,6 +29,7 @@ export function ServerActions({
   const stopDialog = useRef<HTMLDialogElement>(null);
   const running = s.desired_state === "running";
   const hostId = s.summary.hosting_on?.node_id;
+  const lowMemory = s.summary.low_memory_warning;
   const targets = nodes.filter(
     (n) =>
       n.hosting_enabled &&
@@ -170,6 +172,18 @@ export function ServerActions({
           </Button>
         )}
       </div>
+      {lowMemory && (
+        <div
+          className="max-w-sm text-left [overflow-wrap:anywhere]"
+          role="status"
+        >
+          <WarnNote>
+            Low RAM on {lowMemory.node_name}.{" "}
+            {ramAmount(lowMemory.available_mb)} was available at startup. The
+            game recommends {ramAmount(lowMemory.recommended_mb)}.
+          </WarnNote>
+        </div>
+      )}
       <dialog
         ref={stopDialog}
         aria-labelledby={stopTitle}

@@ -18,6 +18,7 @@ import (
 
 	"github.com/grendalaget/varde/go/ids"
 
+	"github.com/grendalaget/varde/apps/controlplane/internal/catalog"
 	"github.com/grendalaget/varde/apps/controlplane/internal/scheduler"
 	"github.com/grendalaget/varde/apps/controlplane/internal/store"
 )
@@ -674,6 +675,10 @@ func (r *Reconciler) activateWith(ctx context.Context, srv *store.Server, recove
 	leaseTTL := r.Timings.ForProfile(targetNode.LeaseProfile).LeaseTTLMs
 
 	// --- lease + execution in one transaction ---
+	placement := map[string]any{"score": dec.Score, "reasons": dec.Reasons}
+	if dec.LowMemoryWarning != nil {
+		placement["low_memory_warning"] = dec.LowMemoryWarning
+	}
 	exec := &store.Execution{
 		ID:             ids.Must(ids.Execution),
 		ServerID:       srv.ID,
@@ -682,7 +687,7 @@ func (r *Reconciler) activateWith(ctx context.Context, srv *store.Server, recove
 		State:          "preparing",
 		Action:         "run",
 		LeaseExpiresAt: now + leaseTTL + r.Timings.StartGraceMs,
-		PlacementJSON:  mustJSON(map[string]any{"score": dec.Score, "reasons": dec.Reasons}),
+		PlacementJSON:  mustJSON(placement),
 		CreatedAt:      now,
 	}
 	if restore != nil {
@@ -851,7 +856,7 @@ func (r *Reconciler) nodeView(ctx context.Context, n *store.Node, restore *store
 			Runtimes          []string `json:"runtimes"`
 			CachedDeployments []string `json:"cached_deployments"`
 			SteamApps         []int64  `json:"steam_apps"`
-			MemoryAvailableMB int64    `json:"memory_available_mb"`
+			MemoryAvailableMB *int64   `json:"memory_available_mb"`
 			DiskFreeBytes     int64    `json:"disk_free_bytes"`
 			OnBattery         bool     `json:"on_battery"`
 			UserActive        bool     `json:"user_active"`
@@ -1127,6 +1132,13 @@ func (r *Reconciler) activateMigration(ctx context.Context, srv *store.Server, m
 	if warm {
 		role = "incoming"
 	}
+	placement := map[string]any{"reasons": []string{"migration to " + m.ToNodeID}}
+	if game := catalog.Get(srv.GameID); game != nil {
+		target := r.nodeView(ctx, targetNode, nil, nil)
+		if warning := target.LowMemoryWarning(game.MinMemoryMB); warning != nil {
+			placement["low_memory_warning"] = warning
+		}
+	}
 	exec := &store.Execution{
 		ID:                ids.Must(ids.Execution),
 		ServerID:          srv.ID,
@@ -1136,7 +1148,7 @@ func (r *Reconciler) activateMigration(ctx context.Context, srv *store.Server, m
 		Action:            "run",
 		LeaseExpiresAt:    now + leaseTTL + r.Timings.StartGraceMs,
 		RestoreSnapshotID: m.FinalSnapshotID,
-		PlacementJSON:     mustJSON(map[string]any{"reasons": []string{"migration to " + m.ToNodeID}}),
+		PlacementJSON:     mustJSON(placement),
 		CreatedAt:         now,
 		Role:              role,
 	}

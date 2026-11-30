@@ -8,10 +8,11 @@ import (
 )
 
 func okNode(id string) NodeView {
+	available := int64(4096)
 	return NodeView{
 		ID: id, Online: true, AdminState: "active", HostingEnabled: true,
 		OS: "linux", Arch: "amd64", Drivers: []string{"testgame"},
-		MemoryAvailableMB: 4096, DiskFreeBytes: 1 << 40,
+		MemoryAvailableMB: &available, DiskFreeBytes: 1 << 40,
 	}
 }
 
@@ -180,7 +181,6 @@ func TestPlaceHardConstraints(t *testing.T) {
 		{"missing driver", func(n *NodeView) { n.Drivers = nil }},
 		{"wrong os", func(n *NodeView) { n.OS = "windows" }},
 		{"wrong arch", func(n *NodeView) { n.Arch = "arm64" }},
-		{"low memory", func(n *NodeView) { n.MemoryAvailableMB = 512 }},
 		{"over max memory", func(n *NodeView) { m := int64(512); n.MaxMemoryMB = &m }},
 		{"low disk", func(n *NodeView) { n.DiskFreeBytes = 10 }},
 		{"missing runtime", func(n *NodeView) { n.Runtimes = nil }},
@@ -204,6 +204,42 @@ func TestPlaceHardConstraints(t *testing.T) {
 		if !ok || len(se.Reasons) == 0 {
 			t.Fatalf("%s: expected reasons", tc.name)
 		}
+	}
+}
+
+func TestPlaceWithLowAvailableMemory(t *testing.T) {
+	low := okNode("node_a")
+	low.Name = "DESKTOP"
+	*low.MemoryAvailableMB = 0
+	want := LowMemoryWarning{NodeName: low.Name, AvailableMB: 0, RecommendedMB: testGame.MinMemoryMB}
+	d, err := Place(testSrv, testGame, []NodeView{low}, SnapView{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.NodeID != low.ID || d.LowMemoryWarning == nil || *d.LowMemoryWarning != want {
+		t.Fatalf("decision = %+v, want placement on %s with warning %+v", d, low.ID, want)
+	}
+
+	healthy := okNode("node_b")
+	*healthy.MemoryAvailableMB = testGame.MinMemoryMB
+	d, err = Place(testSrv, testGame, []NodeView{low, healthy}, SnapView{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.NodeID != healthy.ID || d.LowMemoryWarning != nil {
+		t.Fatalf("decision = %+v, want placement on %s without a warning", d, healthy.ID)
+	}
+}
+
+func TestPlaceWithoutReportedMemory(t *testing.T) {
+	n := okNode("node_a")
+	n.MemoryAvailableMB = nil
+	d, err := Place(testSrv, testGame, []NodeView{n}, SnapView{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.LowMemoryWarning != nil {
+		t.Fatalf("warning for unreported RAM: %+v", d.LowMemoryWarning)
 	}
 }
 

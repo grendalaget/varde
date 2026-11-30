@@ -58,6 +58,9 @@ func (e *env) startMinecraft(a, b *agent) (string, *agent, *agent, string, int64
 func TestShutdownHandoffWarmMigrates(t *testing.T) {
 	e := newEnv(t)
 	srv, host, other, execA, epA := e.startMinecraft(e.newAgent("nodeA"), e.newAgent("nodeB"))
+	targetCaps := javaCaps()
+	targetCaps["memory_available_mb"] = 512
+	other.heartbeatCaps(nil, targetCaps)
 
 	// the host starts a clean shutdown: draining, server still running
 	host.heartbeatCaps(nil, drainingCaps("native", "java"))
@@ -96,7 +99,7 @@ func TestShutdownHandoffWarmMigrates(t *testing.T) {
 		t.Fatalf("replica ready: %d %s", r.Status, r.Raw)
 	}
 	e.reconcile()
-	d, _ = other.heartbeatCaps(nil, javaCaps())
+	d, _ = other.heartbeatCaps(nil, targetCaps)
 	if len(d.Executions) != 1 || d.Executions[0].Restore == nil || d.Executions[0].Restore.SnapshotID != "snap_h" {
 		t.Fatalf("incoming exec on target: %+v", d.Executions)
 	}
@@ -107,6 +110,14 @@ func TestShutdownHandoffWarmMigrates(t *testing.T) {
 	e.reconcile()
 	if ex := e.activeExec(srv); ex == nil || ex["id"] != execB {
 		t.Fatalf("target should serve after the flip: %+v", ex)
+	}
+	result := e.mustOK(e.do("GET", "/v1/servers/"+srv, nil, e.token))
+	summary := result["summary"].(map[string]any)
+	hostingOn := summary["hosting_on"].(map[string]any)
+	warning, _ := summary["low_memory_warning"].(map[string]any)
+	if warning["node_name"] != hostingOn["name"] || warning["available_mb"] != float64(512) ||
+		warning["recommended_mb"] != float64(2048) {
+		t.Fatalf("expected to see the new host's RAM shortfall after handoff, got %+v", summary)
 	}
 	d, _ = host.heartbeatCaps(nil, drainingCaps("native", "java"))
 	handoff := false

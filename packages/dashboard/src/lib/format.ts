@@ -27,6 +27,10 @@ export function bytes(n?: number | null): string {
   return `${v.toFixed(v >= 10 || i === 0 ? 0 : 1)} ${u[i]}`;
 }
 
+export function ramAmount(mb: number): string {
+  return `${mb.toLocaleString()} MB`;
+}
+
 export function rtt(us?: number | null): string {
   if (!us) return "";
   return `${Math.max(1, Math.round(us / 1000))} ms`;

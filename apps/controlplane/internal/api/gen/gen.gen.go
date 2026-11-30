@@ -1400,6 +1400,13 @@ type LoginRequest struct {
 	Password string              `json:"password"`
 }
 
+// LowMemoryWarning A RAM shortfall reported by the machine when the current execution was assigned.
+type LowMemoryWarning struct {
+	AvailableMb   int64  `json:"available_mb"`
+	NodeName      string `json:"node_name"`
+	RecommendedMb int64  `json:"recommended_mb"`
+}
+
 // ManagedServerStatus defines model for ManagedServerStatus.
 type ManagedServerStatus struct {
 	NodeName  *string                  `json:"node_name,omitempty"`
@@ -1711,7 +1718,10 @@ type ServerSummary struct {
 		Replicas   *[]SaveHolder `json:"replicas,omitempty"`
 		SnapshotId string        `json:"snapshot_id"`
 	} `json:"latest_save,omitempty"`
-	OnlyOnOneMachine *bool `json:"only_on_one_machine,omitempty"`
+
+	// LowMemoryWarning A RAM shortfall reported by the machine when the current execution was assigned.
+	LowMemoryWarning *LowMemoryWarning `json:"low_memory_warning,omitempty"`
+	OnlyOnOneMachine *bool             `json:"only_on_one_machine,omitempty"`
 }
 
 // Service defines model for Service.
