@@ -162,6 +162,9 @@ func TestPluginStateReplicatesAcrossLeaders(t *testing.T) {
 	if got := readState(); got != snapshot {
 		t.Fatal("unchanged snapshot was rewritten after a modification time change")
 	}
+	if marker, err := os.ReadFile(filepath.Join(first.pluginDir(id), "state.synced")); err != nil || string(marker) != snapshot.Digest {
+		t.Fatalf("saved state marker = %q, error = %v, want %s", marker, err, snapshot.Digest)
+	}
 	firstLeader.value.Store(false)
 
 	secondState := filepath.Join(second.pluginDir(id), "state")
@@ -215,6 +218,17 @@ func TestPluginStateReplicatesAcrossLeaders(t *testing.T) {
 		t.Fatal("oversized state overwrote the previous snapshot")
 	}
 	_ = getTestURL(t, listURL)
+	newer := []byte(`{"group":"newer local settings not yet replicated"}`)
+	if err := os.WriteFile(restored, newer, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	second.stopAll()
+	if err := second.startInstalled(installed, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(restored); err != nil || !bytes.Equal(got, newer) {
+		t.Fatalf("same-machine restart lost newer local state: %q, %v", got, err)
+	}
 	if err := os.Remove(large); err != nil {
 		t.Fatal(err)
 	}

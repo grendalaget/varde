@@ -27,8 +27,9 @@ const (
 var errPluginStateTooLarge = errors.New("plugin state exceeds the 8 MiB snapshot limit")
 
 type pluginState struct {
-	digest    string
-	oversized bool
+	digest        string
+	oversized     bool
+	markerPending bool
 }
 
 func (s *Supervisor) restorePluginState(ctx context.Context, id, dir string) (*pluginState, error) {
@@ -42,12 +43,19 @@ func (s *Supervisor) restorePluginState(ctx context.Context, id, dir string) (*p
 	if err != nil {
 		return nil, fmt.Errorf("load snapshot: %w", err)
 	}
+	marker, err := os.ReadFile(dir + ".synced")
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("read plugin state marker: %w", err)
+	}
+	if string(marker) == saved.Digest {
+		return &pluginState{digest: saved.Digest}, nil
+	}
 	local, err := snapshotPluginState(dir)
 	if err != nil && !errors.Is(err, errPluginStateTooLarge) {
 		return nil, fmt.Errorf("inspect local state: %w", err)
 	}
 	if err == nil && pluginStateDigest(local) == saved.Digest {
-		return &pluginState{digest: saved.Digest}, nil
+		return syncedPluginState(dir, saved.Digest)
 	}
 	sealed, err := s.opts.Secrets.Open(saved.SealedArchive, pluginStateAAD+id)
 	if err != nil {
@@ -63,7 +71,27 @@ func (s *Supervisor) restorePluginState(ctx context.Context, id, dir string) (*p
 	if err := replacePluginState(dir, archive, saved.Digest); err != nil {
 		return nil, err
 	}
-	return &pluginState{digest: saved.Digest}, nil
+	return syncedPluginState(dir, saved.Digest)
+}
+
+func syncedPluginState(dir, digest string) (*pluginState, error) {
+	if err := writePluginStateMarker(dir, digest); err != nil {
+		return nil, fmt.Errorf("record restored plugin state: %w", err)
+	}
+	return &pluginState{digest: digest}, nil
+}
+
+func writePluginStateMarker(dir, digest string) error {
+	temp, err := os.CreateTemp(filepath.Dir(dir), ".state-sync-")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(temp.Name()) }()
+	_, writeErr := temp.WriteString(digest)
+	if err := errors.Join(writeErr, temp.Close()); err != nil {
+		return err
+	}
+	return os.Rename(temp.Name(), dir+".synced")
 }
 
 func (s *Supervisor) persistPluginState(ctx context.Context, id, dir string, state *pluginState) {
@@ -93,6 +121,14 @@ func (s *Supervisor) persistPluginState(ctx context.Context, id, dir string, sta
 			return
 		}
 		state.digest = digest
+		state.markerPending = true
+	}
+	if state.markerPending {
+		if err := writePluginStateMarker(dir, state.digest); err != nil {
+			s.opts.Log.Error("record saved plugin state", "plugin", id, "error", err)
+		} else {
+			state.markerPending = false
+		}
 	}
 	if state.oversized && s.isLeader() {
 		if err := s.opts.Store.UpdateInstalledPluginStateError(ctx, id, errPluginStateTooLarge.Error(), ""); err != nil {
