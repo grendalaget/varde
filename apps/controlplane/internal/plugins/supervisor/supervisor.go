@@ -356,6 +356,9 @@ func (s *Supervisor) Uninstall(ctx context.Context, id string) error {
 		return err
 	}
 	s.stopInstalled(id)
+	if err := s.opts.Store.DeleteInstalledPlugin(ctx, id); err != nil {
+		return err
+	}
 	if err := s.opts.Store.RevokeServiceToken(ctx, installed.ServiceTokenID); err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
@@ -363,12 +366,6 @@ func (s *Supervisor) Uninstall(ctx context.Context, id string) error {
 		if err := s.opts.Registry.Remove(id); err != nil {
 			return err
 		}
-	}
-	if !s.isLeader() {
-		return errors.New("plugin uninstall is available only on the primary control plane")
-	}
-	if err := s.opts.Store.DeleteInstalledPlugin(ctx, id); err != nil {
-		return err
 	}
 	entry := plugins.CatalogEntry{ID: installed.ID, Version: installed.Version}
 	if err := os.RemoveAll(s.versionDir(entry)); err != nil {

@@ -442,6 +442,20 @@ func TestInstallRestartAndUninstall(t *testing.T) {
 		t.Fatalf("repaired binary SHA-256 = %q, want %q", latest.BinarySHA256, installed.BinarySHA256)
 	}
 
+	if _, err := db.DB.Exec(`
+		CREATE TRIGGER fail_plugin_delete BEFORE DELETE ON installed_plugins
+		BEGIN SELECT RAISE(ABORT, 'test plugin delete failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := supervisor.Uninstall(ctx, "test-plugin"); err == nil || !strings.Contains(err.Error(), "test plugin delete failure") {
+		t.Fatalf("uninstall error = %v, want injected delete failure", err)
+	}
+	if token, err := db.ServiceTokenByID(ctx, installed.ServiceTokenID); err != nil || token.RevokedAt != nil {
+		t.Fatalf("failed uninstall revoked the installed plugin's token: %+v, %v", token, err)
+	}
+	if _, err := db.DB.Exec(`DROP TRIGGER fail_plugin_delete`); err != nil {
+		t.Fatal(err)
+	}
 	if err := supervisor.Uninstall(ctx, "test-plugin"); err != nil {
 		t.Fatalf("Uninstall: %v", err)
 	}
