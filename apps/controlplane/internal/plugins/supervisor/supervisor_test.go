@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -63,6 +64,264 @@ func TestDownloadRejectsSHA256Mismatch(t *testing.T) {
 	}, plugins.Asset{URL: server.URL, SHA256: "1" + strings.Repeat("0", 63)}, filepath.Join(t.TempDir(), "plugins", "test-plugin", "1.0.0"))
 	if err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
 		t.Fatalf("download error = %v, want SHA-256 mismatch", err)
+	}
+}
+
+func TestPluginStateReplicatesAcrossLeaders(t *testing.T) {
+	ctx := context.Background()
+	const id = "test-plugin"
+	manifest := []byte(`{"id":"test-plugin","name":"Test plugin","version":"1.0.0","base_url":"http://127.0.0.1:1","secret_env":"UNUSED","service_token":"plugin-test-plugin"}`)
+	archive := releaseArchive(t, buildTestPlugin(t), manifest)
+	assetServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(archive)
+	}))
+	defer assetServer.Close()
+	catalog, err := plugins.ParseCatalog(mustJSON(t, []plugins.CatalogEntry{{
+		ID: id, Name: "Test plugin", Description: "Replicated state test", Version: "1.0.0",
+		Scopes: []string{"members"},
+		Assets: map[string]plugins.Asset{runtime.GOOS + "/" + runtime.GOARCH: {
+			URL: assetServer.URL, SHA256: pluginStateDigest(archive),
+		}},
+	}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open("sqlite://"+filepath.Join(t.TempDir(), "cp.db"), store.RealClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	key := bytes.Repeat([]byte("r"), 32)
+	manager, err := secrets.New(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("VARDE_SECRETS_KEY", base64.StdEncoding.EncodeToString(key))
+	newSupervisor := func(leader *mutableTestLeader) *Supervisor {
+		t.Helper()
+		s, err := New(Options{
+			DataDir: t.TempDir(), Store: db, Registry: mustEmptyRegistry(t), Catalog: catalog,
+			Secrets: manager, HTTPClient: assetServer.Client(), Leader: leader,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	waitFor := func(message string, check func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if check() {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal(message)
+	}
+	readState := func() store.InstalledPluginState {
+		t.Helper()
+		state, err := db.InstalledPluginState(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return *state
+	}
+
+	firstLeader, secondLeader := &mutableTestLeader{}, &mutableTestLeader{}
+	firstLeader.value.Store(true)
+	first, second := newSupervisor(firstLeader), newSupervisor(secondLeader)
+	defer first.stopAll()
+	defer second.stopAll()
+	installed, err := first.Install(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstState := filepath.Join(first.pluginDir(id), "state", "groups")
+	if err := os.Mkdir(firstState, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	data := []byte(`{"group":"settings from first leader"}`)
+	temp, groups := filepath.Join(firstState, "pending"), filepath.Join(firstState, "groups.json")
+	if err := os.WriteFile(temp, data, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(temp, groups); err != nil {
+		t.Fatal(err)
+	}
+	first.reconcile(ctx)
+	waitFor("reconcile did not persist plugin state", func() bool {
+		_, err := db.InstalledPluginState(ctx, id)
+		return err == nil
+	})
+	snapshot := readState()
+	newTime := time.Now().Add(time.Hour)
+	if err := os.Chtimes(groups, newTime, newTime); err != nil {
+		t.Fatal(err)
+	}
+	first.stopAll()
+	if got := readState(); got != snapshot {
+		t.Fatal("unchanged snapshot was rewritten after a modification time change")
+	}
+	if marker, err := os.ReadFile(filepath.Join(first.pluginDir(id), "state.synced")); err != nil || string(marker) != strconv.FormatInt(snapshot.Generation, 10) {
+		t.Fatalf("saved state marker = %q, error = %v, want %d", marker, err, snapshot.Generation)
+	}
+	firstLeader.value.Store(false)
+
+	secondState := filepath.Join(second.pluginDir(id), "state")
+	if err := os.MkdirAll(secondState, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(secondState, "stale")
+	if err := os.WriteFile(stale, []byte("local-only"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	second.reconcile(ctx)
+	if _, err := os.Stat(stale); err != nil || readState() != snapshot {
+		t.Fatalf("replica touched plugin state: stale file stat error = %v", err)
+	}
+	secondLeader.value.Store(true)
+	second.reconcile(ctx)
+	if err := second.startInstalled(installed, true); err != nil {
+		t.Fatal(err)
+	}
+	listURL := fmt.Sprintf("http://127.0.0.1:%d/list", installed.Port)
+	if body := getTestURL(t, listURL); !strings.Contains(body, `"title":"start 2"`) {
+		t.Fatalf("promoted plugin did not see the snapshot on startup: %s", body)
+	}
+	restored := filepath.Join(secondState, "groups", "groups.json")
+	if got, err := os.ReadFile(restored); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("restored state = %s, error = %v, want %s", got, err, data)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("stale state survived restore: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(restored)
+		if err != nil || info.Mode().Perm() != 0o640 {
+			t.Fatalf("restored file mode: %v, error = %v", info, err)
+		}
+	}
+
+	large := filepath.Join(secondState, "large")
+	if err := os.WriteFile(large, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(large, maxPluginStateBytes); err != nil {
+		t.Fatal(err)
+	}
+	second.reconcile(ctx)
+	waitFor("oversized snapshot did not set the plugin's error message", func() bool {
+		row, err := db.InstalledPlugin(ctx, id)
+		return err == nil && row.Status == runningStatus && row.Error == errPluginStateTooLarge.Error()
+	})
+	if readState() != snapshot {
+		t.Fatal("oversized state overwrote the previous snapshot")
+	}
+	_ = getTestURL(t, listURL)
+	newer := []byte(`{"group":"newer local settings not yet replicated"}`)
+	if err := os.WriteFile(restored, newer, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	second.stopAll()
+	if err := second.startInstalled(installed, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(restored); err != nil || !bytes.Equal(got, newer) {
+		t.Fatalf("same-machine restart lost newer local state: %q, %v", got, err)
+	}
+	if err := os.Remove(large); err != nil {
+		t.Fatal(err)
+	}
+	second.stopAll()
+	promotedSnapshot := readState()
+	if promotedSnapshot.Digest == snapshot.Digest {
+		t.Fatal("shutdown did not flush the promoted plugin's changed state")
+	}
+	if err := os.WriteFile(restored, data, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(secondState, "starts"), []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	second.persistPluginState(ctx, id, secondState, &pluginState{
+		digest: promotedSnapshot.Digest, generation: promotedSnapshot.Generation,
+	})
+	repeated := readState()
+	if repeated.Digest != snapshot.Digest || repeated.Generation <= promotedSnapshot.Generation {
+		t.Fatal("second leader did not save the original bytes as a new generation")
+	}
+	secondLeader.value.Store(false)
+	firstLeader.value.Store(true)
+	if err := os.WriteFile(groups, []byte("former leader's changes"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	oldState := &pluginState{digest: snapshot.Digest, generation: snapshot.Generation}
+	first.persistPluginState(ctx, id, filepath.Dir(firstState), oldState)
+	if got := readState(); got != repeated || !oldState.needsRestore || oldState.generation != 0 {
+		t.Fatal("stale save changed the other leader's snapshot or retained the stale generation")
+	}
+	if err := first.startInstalled(installed, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(groups); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("former leader did not restore the winning snapshot: %q, %v", got, err)
+	}
+}
+
+func TestRestorePluginStateRejectsInvalidArchive(t *testing.T) {
+	for _, header := range []*tar.Header{
+		{Name: "../escape", Typeflag: tar.TypeReg},
+		{Name: "path/../escape", Typeflag: tar.TypeReg},
+		{Name: "/absolute", Typeflag: tar.TypeReg},
+		{Name: "link", Typeflag: tar.TypeSymlink, Linkname: "current"},
+	} {
+		t.Run(header.Name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "state")
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			current := filepath.Join(dir, "current")
+			if err := os.WriteFile(current, []byte("keep"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			archive := writeTestArchive(t, []archiveEntry{
+				{header: &tar.Header{Name: "valid", Typeflag: tar.TypeReg}},
+				{header: header},
+			})
+			zr, err := gzip.NewReader(bytes.NewReader(archive))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = zr.Close() }()
+			var raw bytes.Buffer
+			if _, err := raw.ReadFrom(zr); err != nil {
+				t.Fatal(err)
+			}
+			if err := replacePluginState(dir, archive, pluginStateDigest(raw.Bytes())); err == nil {
+				t.Fatal("restored an invalid plugin state archive")
+			}
+			if got, err := os.ReadFile(current); err != nil || string(got) != "keep" {
+				t.Fatalf("failed restore changed existing data: %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestRestoreEmptyPluginState(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "stale"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := snapshotPluginState(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := replacePluginState(dir, writeTestArchive(t, nil), pluginStateDigest(raw)); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("restored empty state has entries %v, error = %v", entries, err)
 	}
 }
 
@@ -197,6 +456,37 @@ func TestInstallRestartAndUninstall(t *testing.T) {
 		t.Fatalf("repaired binary SHA-256 = %q, want %q", latest.BinarySHA256, installed.BinarySHA256)
 	}
 
+	if _, err := db.DB.Exec(`
+		CREATE TRIGGER fail_plugin_delete BEFORE DELETE ON installed_plugins
+		BEGIN SELECT RAISE(ABORT, 'test plugin delete failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := supervisor.Uninstall(ctx, "test-plugin"); err == nil || !strings.Contains(err.Error(), "test plugin delete failure") {
+		t.Fatalf("uninstall error = %v, want injected delete failure", err)
+	}
+	if token, err := db.ServiceTokenByID(ctx, installed.ServiceTokenID); err != nil || token.RevokedAt != nil {
+		t.Fatalf("failed uninstall revoked the installed plugin's token: %+v, %v", token, err)
+	}
+	if _, err := db.DB.Exec(`DROP TRIGGER fail_plugin_delete`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DB.Exec(`
+		CREATE TRIGGER fail_plugin_revoke BEFORE UPDATE OF revoked_at ON service_tokens
+		BEGIN SELECT RAISE(ABORT, 'test plugin revoke failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := supervisor.Uninstall(ctx, "test-plugin"); err == nil || !strings.Contains(err.Error(), "test plugin revoke failure") {
+		t.Fatalf("uninstall error = %v, want injected revoke failure", err)
+	}
+	if _, err := db.InstalledPlugin(ctx, "test-plugin"); err != nil {
+		t.Fatalf("failed token revocation did not roll back plugin deletion: %v", err)
+	}
+	if _, err := db.InstalledPluginState(ctx, "test-plugin"); err != nil {
+		t.Fatalf("failed token revocation did not roll back snapshot deletion: %v", err)
+	}
+	if _, err := db.DB.Exec(`DROP TRIGGER fail_plugin_revoke`); err != nil {
+		t.Fatal(err)
+	}
 	if err := supervisor.Uninstall(ctx, "test-plugin"); err != nil {
 		t.Fatalf("Uninstall: %v", err)
 	}
@@ -212,6 +502,9 @@ func TestInstallRestartAndUninstall(t *testing.T) {
 	}
 	if _, err := db.InstalledPlugin(ctx, "test-plugin"); err == nil {
 		t.Fatal("uninstall left the installed-plugin row")
+	}
+	if _, err := db.InstalledPluginState(ctx, "test-plugin"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("plugin snapshot still present after uninstall: %v", err)
 	}
 	if _, err := os.Stat(stateDir); err != nil {
 		t.Fatalf("uninstall removed persistent state: %v", err)

@@ -122,6 +122,86 @@ func (s *Store) DeleteInstalledPlugin(ctx context.Context, id string) error {
 	return err
 }
 
+func (s *Store) UninstallPlugin(ctx context.Context, id string) error {
+	tx, err := s.DB.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var tokenID string
+	err = tx.GetContext(ctx, &tokenID, s.Rebind(`
+		DELETE FROM installed_plugins WHERE id=? RETURNING service_token_id`), id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, s.Rebind(`
+		UPDATE service_tokens SET revoked_at=? WHERE id=? AND revoked_at IS NULL`), s.NowMs(), tokenID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+type InstalledPluginState struct {
+	PluginID      string `db:"plugin_id"`
+	SealedArchive string `db:"sealed_archive"`
+	Digest        string `db:"digest"`
+	Generation    int64  `db:"generation"`
+	UpdatedAt     int64  `db:"updated_at"`
+}
+
+func (s *Store) InstalledPluginState(ctx context.Context, id string) (*InstalledPluginState, error) {
+	var state InstalledPluginState
+	err := s.q().GetContext(ctx, &state, s.Rebind(`
+		SELECT * FROM installed_plugin_state WHERE plugin_id=?`), id)
+	if errors.Is(err, sql.ErrNoRows) || isMissingTable(err, "installed_plugin_state") {
+		return nil, ErrNotFound
+	}
+	return &state, err
+}
+
+func (s *Store) SetInstalledPluginState(ctx context.Context, state *InstalledPluginState, expectedGeneration int64) error {
+	var result sql.Result
+	var err error
+	if expectedGeneration == 0 {
+		result, err = s.q().ExecContext(ctx, s.Rebind(`
+			INSERT INTO installed_plugin_state (plugin_id, sealed_archive, digest, generation, updated_at)
+			VALUES (?, ?, ?, 1, ?) ON CONFLICT (plugin_id) DO NOTHING`),
+			state.PluginID, state.SealedArchive, state.Digest, state.UpdatedAt)
+	} else {
+		result, err = s.q().ExecContext(ctx, s.Rebind(`
+			UPDATE installed_plugin_state SET sealed_archive=?, digest=?, generation=generation+1, updated_at=?
+			WHERE plugin_id=? AND generation=?`),
+			state.SealedArchive, state.Digest, state.UpdatedAt, state.PluginID, expectedGeneration)
+	}
+	if err != nil {
+		return err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rows == 0 {
+		return ErrConflict
+	}
+	return nil
+}
+
+func (s *Store) DeleteInstalledPluginState(ctx context.Context, id string) error {
+	_, err := s.q().ExecContext(ctx, s.Rebind(`DELETE FROM installed_plugin_state WHERE plugin_id=?`), id)
+	return err
+}
+
+func (s *Store) UpdateInstalledPluginStateError(ctx context.Context, id, previous, message string) error {
+	_, err := s.q().ExecContext(ctx, s.Rebind(`
+		UPDATE installed_plugins SET error=?, updated_at=? WHERE id=? AND error=?`),
+		message, s.NowMs(), id, previous)
+	return err
+}
+
 func (s *Store) ServiceTokenByID(ctx context.Context, id string) (*ServiceToken, error) {
 	var token ServiceToken
 	err := s.q().GetContext(ctx, &token, s.Rebind(`SELECT * FROM service_tokens WHERE id=?`), id)

@@ -61,13 +61,16 @@ type credentials struct {
 }
 
 type managedProcess struct {
-	cancel   context.CancelFunc
-	done     chan struct{}
-	ready    chan struct{}
-	readyErr error
-	once     sync.Once
-	healthy  atomic.Bool
-	retired  atomic.Bool
+	cancel     context.CancelFunc
+	done       chan struct{}
+	ready      chan struct{}
+	readyErr   error
+	once       sync.Once
+	healthy    atomic.Bool
+	retired    atomic.Bool
+	stateReady chan struct{}
+	state      *pluginState
+	snapshot   chan struct{}
 }
 
 type Supervisor struct {
@@ -353,16 +356,13 @@ func (s *Supervisor) Uninstall(ctx context.Context, id string) error {
 		return err
 	}
 	s.stopInstalled(id)
-	if err := s.opts.Store.RevokeServiceToken(ctx, installed.ServiceTokenID); err != nil && !errors.Is(err, store.ErrNotFound) {
+	if err := s.opts.Store.UninstallPlugin(ctx, id); err != nil {
 		return err
 	}
 	if plugin, ok := s.opts.Registry.Get(id); ok && plugin.ManifestPath == "" {
 		if err := s.opts.Registry.Remove(id); err != nil {
 			return err
 		}
-	}
-	if err := s.opts.Store.DeleteInstalledPlugin(ctx, id); err != nil {
-		return err
 	}
 	entry := plugins.CatalogEntry{ID: installed.ID, Version: installed.Version}
 	if err := os.RemoveAll(s.versionDir(entry)); err != nil {
@@ -403,6 +403,9 @@ func (s *Supervisor) reconcile(ctx context.Context) {
 	known := make(map[string]struct{}, len(installed))
 	for _, row := range installed {
 		known[row.ID] = struct{}{}
+		if leader {
+			s.requestPluginSnapshot(row.ID)
+		}
 		if err := s.ensureInstalled(ctx, row); err != nil {
 			s.opts.Log.Error("prepare installed plugin", "plugin", row.ID, "error", err)
 			if leader {
@@ -585,9 +588,11 @@ func (s *Supervisor) updateInstalledWith(ctx context.Context, current store.Inst
 	}
 	runCtx, cancel := context.WithCancel(parent)
 	process := &managedProcess{
-		cancel: cancel,
-		done:   make(chan struct{}),
-		ready:  make(chan struct{}),
+		cancel:     cancel,
+		done:       make(chan struct{}),
+		ready:      make(chan struct{}),
+		stateReady: make(chan struct{}),
+		snapshot:   make(chan struct{}, 1),
 	}
 	process.healthy.Store(true)
 	s.signalReady(process, nil)
@@ -613,13 +618,13 @@ func (s *Supervisor) updateInstalledWith(ctx context.Context, current store.Inst
 	if oldProcess != nil {
 		oldProcess.retired.Store(true)
 	}
-	go s.runProcessLoop(runCtx, next, process, candidate)
 	adopted = true
 	s.mu.Unlock()
 	if oldProcess != nil {
 		oldProcess.cancel()
 		<-oldProcess.done
 	}
+	go s.runProcessLoop(runCtx, next, process, candidate)
 	if oldDir := filepath.Join(s.pluginDir(current.ID), current.Version); oldDir != s.versionDir(entry) {
 		if err := os.RemoveAll(oldDir); err != nil {
 			s.opts.Log.Warn("remove previous plugin version", "plugin", current.ID, "version", current.Version, "error", err)
@@ -652,13 +657,20 @@ func (s *Supervisor) startCandidate(ctx context.Context, row store.InstalledPlug
 	if err := os.Chmod(stateDir, 0o700); err != nil {
 		return nil, fmt.Errorf("secure plugin state directory: %w", err)
 	}
+	state, err := s.pluginStateForCandidate(ctx, row.ID, stateDir)
+	if err != nil {
+		return nil, fmt.Errorf("restore plugin state: %w", err)
+	}
+	if !s.isLeader() {
+		return nil, errors.New("plugin candidate must run on the primary control plane")
+	}
 	cmd := exec.Command(binaryPath)
 	cmd.Dir = stateDir
 	cmd.Env = pluginEnvironment(s.opts.ControlPlaneURL, netJoinHostPort("127.0.0.1", int(row.Port)), stateDir, creds)
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start plugin candidate: %w", err)
 	}
-	candidate := &runningCommand{cmd: cmd, waitResult: make(chan error, 1)}
+	candidate := &runningCommand{cmd: cmd, waitResult: make(chan error, 1), state: state}
 	go func() { candidate.waitResult <- cmd.Wait() }()
 	healthy, exited, healthErr := s.waitHealthy(ctx, int(row.Port), candidate.waitResult)
 	if !healthy {
@@ -672,6 +684,24 @@ func (s *Supervisor) startCandidate(ctx context.Context, row store.InstalledPlug
 		return nil, healthErr
 	}
 	return candidate, nil
+}
+
+func (s *Supervisor) pluginStateForCandidate(ctx context.Context, id, dir string) (*pluginState, error) {
+	s.mu.Lock()
+	process := s.running[id]
+	s.mu.Unlock()
+	if process != nil {
+		select {
+		case <-process.stateReady:
+			// Both versions use the same directory; only the running version
+			// persists it until the candidate is adopted.
+			return process.state, nil
+		case <-process.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return s.restorePluginState(ctx, id, dir)
 }
 
 func (s *Supervisor) replacePlugin(plugin *plugins.Plugin) (*plugins.Plugin, bool, error) {
