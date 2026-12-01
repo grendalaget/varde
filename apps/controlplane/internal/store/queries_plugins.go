@@ -122,6 +122,29 @@ func (s *Store) DeleteInstalledPlugin(ctx context.Context, id string) error {
 	return err
 }
 
+func (s *Store) UninstallPlugin(ctx context.Context, id string) error {
+	tx, err := s.DB.BeginTxx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var tokenID string
+	err = tx.GetContext(ctx, &tokenID, s.Rebind(`
+		DELETE FROM installed_plugins WHERE id=? RETURNING service_token_id`), id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, s.Rebind(`
+		UPDATE service_tokens SET revoked_at=? WHERE id=? AND revoked_at IS NULL`), s.NowMs(), tokenID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 type InstalledPluginState struct {
 	PluginID      string `db:"plugin_id"`
 	SealedArchive string `db:"sealed_archive"`

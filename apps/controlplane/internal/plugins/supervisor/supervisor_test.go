@@ -470,6 +470,23 @@ func TestInstallRestartAndUninstall(t *testing.T) {
 	if _, err := db.DB.Exec(`DROP TRIGGER fail_plugin_delete`); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.DB.Exec(`
+		CREATE TRIGGER fail_plugin_revoke BEFORE UPDATE OF revoked_at ON service_tokens
+		BEGIN SELECT RAISE(ABORT, 'test plugin revoke failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := supervisor.Uninstall(ctx, "test-plugin"); err == nil || !strings.Contains(err.Error(), "test plugin revoke failure") {
+		t.Fatalf("uninstall error = %v, want injected revoke failure", err)
+	}
+	if _, err := db.InstalledPlugin(ctx, "test-plugin"); err != nil {
+		t.Fatalf("failed token revocation did not roll back plugin deletion: %v", err)
+	}
+	if _, err := db.InstalledPluginState(ctx, "test-plugin"); err != nil {
+		t.Fatalf("failed token revocation did not roll back snapshot deletion: %v", err)
+	}
+	if _, err := db.DB.Exec(`DROP TRIGGER fail_plugin_revoke`); err != nil {
+		t.Fatal(err)
+	}
 	if err := supervisor.Uninstall(ctx, "test-plugin"); err != nil {
 		t.Fatalf("Uninstall: %v", err)
 	}
@@ -485,6 +502,9 @@ func TestInstallRestartAndUninstall(t *testing.T) {
 	}
 	if _, err := db.InstalledPlugin(ctx, "test-plugin"); err == nil {
 		t.Fatal("uninstall left the installed-plugin row")
+	}
+	if _, err := db.InstalledPluginState(ctx, "test-plugin"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("plugin snapshot still present after uninstall: %v", err)
 	}
 	if _, err := os.Stat(stateDir); err != nil {
 		t.Fatalf("uninstall removed persistent state: %v", err)

@@ -356,10 +356,7 @@ func (s *Supervisor) Uninstall(ctx context.Context, id string) error {
 		return err
 	}
 	s.stopInstalled(id)
-	if err := s.opts.Store.DeleteInstalledPlugin(ctx, id); err != nil {
-		return err
-	}
-	if err := s.opts.Store.RevokeServiceToken(ctx, installed.ServiceTokenID); err != nil && !errors.Is(err, store.ErrNotFound) {
+	if err := s.opts.Store.UninstallPlugin(ctx, id); err != nil {
 		return err
 	}
 	if plugin, ok := s.opts.Registry.Get(id); ok && plugin.ManifestPath == "" {
