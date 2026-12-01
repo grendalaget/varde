@@ -30,6 +30,7 @@ type pluginState struct {
 	digest        string
 	oversized     bool
 	markerPending bool
+	needsRestore  bool
 }
 
 func (s *Supervisor) restorePluginState(ctx context.Context, id, dir string) (*pluginState, error) {
@@ -95,7 +96,7 @@ func writePluginStateMarker(dir, digest string) error {
 }
 
 func (s *Supervisor) persistPluginState(ctx context.Context, id, dir string, state *pluginState) {
-	if ctx.Err() != nil || !s.isLeader() {
+	if ctx.Err() != nil || state.needsRestore || !s.isLeader() {
 		return
 	}
 	raw, err := snapshotPluginState(dir)
@@ -116,7 +117,13 @@ func (s *Supervisor) persistPluginState(ctx context.Context, id, dir string, sta
 	}
 	digest := pluginStateDigest(raw)
 	if digest != state.digest {
-		if err := s.savePluginState(ctx, id, digest, raw); err != nil {
+		if err := s.savePluginState(ctx, id, state.digest, digest, raw); err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				state.digest = ""
+				state.markerPending = false
+				state.needsRestore = true
+				err = fmt.Errorf("snapshot changed since last sync: %w", err)
+			}
 			s.opts.Log.Error("save plugin state", "plugin", id, "error", err)
 			return
 		}
@@ -146,7 +153,7 @@ func (state *pluginState) errorMessage() string {
 	return ""
 }
 
-func (s *Supervisor) savePluginState(ctx context.Context, id, digest string, raw []byte) error {
+func (s *Supervisor) savePluginState(ctx context.Context, id, expectedDigest, digest string, raw []byte) error {
 	var compressed bytes.Buffer
 	zw := gzip.NewWriter(&compressed)
 	if _, err := zw.Write(raw); err != nil {
@@ -164,7 +171,7 @@ func (s *Supervisor) savePluginState(ctx context.Context, id, digest string, raw
 	}
 	return s.opts.Store.SetInstalledPluginState(ctx, &store.InstalledPluginState{
 		PluginID: id, SealedArchive: sealed, Digest: digest, UpdatedAt: s.opts.Store.NowMs(),
-	})
+	}, expectedDigest)
 }
 
 type pluginStateBuffer struct {

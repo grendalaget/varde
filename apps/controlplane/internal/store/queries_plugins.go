@@ -139,15 +139,31 @@ func (s *Store) InstalledPluginState(ctx context.Context, id string) (*Installed
 	return &state, err
 }
 
-func (s *Store) SetInstalledPluginState(ctx context.Context, state *InstalledPluginState) error {
-	_, err := s.q().ExecContext(ctx, s.Rebind(`
-		INSERT INTO installed_plugin_state (plugin_id, sealed_archive, digest, updated_at)
-		VALUES (?, ?, ?, ?)
-		ON CONFLICT (plugin_id) DO UPDATE SET
-			sealed_archive=excluded.sealed_archive, digest=excluded.digest, updated_at=excluded.updated_at
-		WHERE installed_plugin_state.digest <> excluded.digest`),
-		state.PluginID, state.SealedArchive, state.Digest, state.UpdatedAt)
-	return err
+func (s *Store) SetInstalledPluginState(ctx context.Context, state *InstalledPluginState, expectedDigest string) error {
+	var result sql.Result
+	var err error
+	if expectedDigest == "" {
+		result, err = s.q().ExecContext(ctx, s.Rebind(`
+			INSERT INTO installed_plugin_state (plugin_id, sealed_archive, digest, updated_at)
+			VALUES (?, ?, ?, ?) ON CONFLICT (plugin_id) DO NOTHING`),
+			state.PluginID, state.SealedArchive, state.Digest, state.UpdatedAt)
+	} else {
+		result, err = s.q().ExecContext(ctx, s.Rebind(`
+			UPDATE installed_plugin_state SET sealed_archive=?, digest=?, updated_at=?
+			WHERE plugin_id=? AND digest=?`),
+			state.SealedArchive, state.Digest, state.UpdatedAt, state.PluginID, expectedDigest)
+	}
+	if err != nil {
+		return err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rows == 0 {
+		return ErrConflict
+	}
+	return nil
 }
 
 func (s *Store) DeleteInstalledPluginState(ctx context.Context, id string) error {

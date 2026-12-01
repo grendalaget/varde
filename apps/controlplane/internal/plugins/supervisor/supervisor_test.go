@@ -233,8 +233,25 @@ func TestPluginStateReplicatesAcrossLeaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	second.stopAll()
-	if readState().Digest == snapshot.Digest {
+	promotedSnapshot := readState()
+	if promotedSnapshot.Digest == snapshot.Digest {
 		t.Fatal("shutdown did not flush the promoted plugin's changed state")
+	}
+	secondLeader.value.Store(false)
+	firstLeader.value.Store(true)
+	if err := os.WriteFile(groups, []byte("former leader's changes"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	oldState := &pluginState{digest: snapshot.Digest}
+	first.persistPluginState(ctx, id, filepath.Dir(firstState), oldState)
+	if got := readState(); got != promotedSnapshot || !oldState.needsRestore || oldState.digest != "" {
+		t.Fatal("stale save changed the other leader's snapshot or retained the stale digest")
+	}
+	if err := first.startInstalled(installed, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(groups); err != nil || !bytes.Equal(got, newer) {
+		t.Fatalf("former leader did not restore the winning snapshot: %q, %v", got, err)
 	}
 }
 

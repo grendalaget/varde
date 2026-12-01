@@ -119,25 +119,33 @@ func (s *Supervisor) runProcessLoop(ctx context.Context, row store.InstalledPlug
 		return
 	}
 	if initial == nil {
-		process.state, err = s.restorePluginState(ctx, row.ID, stateDir)
-		if err != nil {
-			err = fmt.Errorf("restore plugin state: %w", err)
-			s.opts.Log.Error("restore plugin state", "plugin", row.ID, "error", err)
-			s.signalReady(process, err)
-			_ = s.updateInstalledPluginStatus(context.Background(), row.ID, errorStatus, err.Error())
-			return
-		}
+		process.state = &pluginState{needsRestore: true}
 	} else {
 		process.state = initial.state
 	}
-	close(process.stateReady)
 
+	stateReady := false
 	backoff := s.opts.RestartMin
 	for {
 		if ctx.Err() != nil {
 			s.markStopped(row.ID, process)
 			s.signalReady(process, ctx.Err())
 			return
+		}
+		if process.state.needsRestore && initial == nil {
+			restored, err := s.restorePluginState(ctx, row.ID, stateDir)
+			if err != nil {
+				err = fmt.Errorf("restore plugin state: %w", err)
+				s.opts.Log.Error("restore plugin state", "plugin", row.ID, "error", err)
+				s.signalReady(process, err)
+				_ = s.updateInstalledPluginStatus(context.Background(), row.ID, errorStatus, err.Error())
+				return
+			}
+			*process.state = *restored
+		}
+		if !stateReady {
+			close(process.stateReady)
+			stateReady = true
 		}
 		var verifiedPath string
 		verifiedPath, err = s.verifyOrRepairBinary(ctx, &row, binaryPath)

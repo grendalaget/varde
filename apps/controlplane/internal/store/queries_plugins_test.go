@@ -78,10 +78,16 @@ func TestInstalledPluginState(t *testing.T) {
 				}
 			}
 			assertMissing()
-			save := func(state InstalledPluginState) {
+			save := func(state InstalledPluginState, expected string) {
 				t.Helper()
-				if err := s.SetInstalledPluginState(ctx, &state); err != nil {
+				if err := s.SetInstalledPluginState(ctx, &state, expected); err != nil {
 					t.Fatal(err)
+				}
+			}
+			assertConflict := func(state InstalledPluginState, expected string) {
+				t.Helper()
+				if err := s.SetInstalledPluginState(ctx, &state, expected); !errors.Is(err, ErrConflict) {
+					t.Fatalf("set state with expected digest %q: %v, want ErrConflict", expected, err)
 				}
 			}
 			assertState := func(want InstalledPluginState) {
@@ -91,18 +97,21 @@ func TestInstalledPluginState(t *testing.T) {
 				}
 			}
 			first := InstalledPluginState{PluginID: plugin.ID, SealedArchive: "first", Digest: "a", UpdatedAt: now}
-			save(first)
+			assertConflict(first, "missing")
+			assertMissing()
+			save(first, "")
 			assertState(first)
-			save(InstalledPluginState{PluginID: plugin.ID, SealedArchive: "re-sealed", Digest: "a", UpdatedAt: now + 1})
+			assertConflict(InstalledPluginState{PluginID: plugin.ID, SealedArchive: "re-sealed", Digest: "a", UpdatedAt: now + 1}, "")
 			assertState(first)
 			next := InstalledPluginState{PluginID: plugin.ID, SealedArchive: "next", Digest: "b", UpdatedAt: now + 2}
-			save(next)
+			save(next, first.Digest)
+			assertConflict(first, first.Digest)
 			assertState(next)
 			if err := s.DeleteInstalledPluginState(ctx, plugin.ID); err != nil {
 				t.Fatal(err)
 			}
 			assertMissing()
-			save(next)
+			save(next, "")
 			if err := s.DeleteInstalledPlugin(ctx, plugin.ID); err != nil {
 				t.Fatal(err)
 			}
