@@ -21,6 +21,7 @@ import (
 type runningCommand struct {
 	cmd        *exec.Cmd
 	waitResult chan error
+	state      *pluginState
 }
 
 func (s *Supervisor) startInstalled(row store.InstalledPlugin, wait bool) error {
@@ -52,9 +53,11 @@ func (s *Supervisor) startInstalled(row store.InstalledPlugin, wait bool) error 
 	}
 	runCtx, cancel := context.WithCancel(parent)
 	process := &managedProcess{
-		cancel: cancel,
-		done:   make(chan struct{}),
-		ready:  make(chan struct{}),
+		cancel:     cancel,
+		done:       make(chan struct{}),
+		ready:      make(chan struct{}),
+		stateReady: make(chan struct{}),
+		snapshot:   make(chan struct{}, 1),
 	}
 	s.running[row.ID] = process
 	s.mu.Unlock()
@@ -115,6 +118,19 @@ func (s *Supervisor) runProcessLoop(ctx context.Context, row store.InstalledPlug
 		_ = s.updateInstalledPluginStatus(context.Background(), row.ID, errorStatus, err.Error())
 		return
 	}
+	if initial == nil {
+		process.state, err = s.restorePluginState(ctx, row.ID, stateDir)
+		if err != nil {
+			err = fmt.Errorf("restore plugin state: %w", err)
+			s.opts.Log.Error("restore plugin state", "plugin", row.ID, "error", err)
+			s.signalReady(process, err)
+			_ = s.updateInstalledPluginStatus(context.Background(), row.ID, errorStatus, err.Error())
+			return
+		}
+	} else {
+		process.state = initial.state
+	}
+	close(process.stateReady)
 
 	backoff := s.opts.RestartMin
 	for {
@@ -141,6 +157,10 @@ func (s *Supervisor) runProcessLoop(ctx context.Context, row store.InstalledPlug
 			continue
 		}
 		binaryPath = verifiedPath
+		if !s.isLeader() {
+			s.signalReady(process, errors.New("plugin must run on the primary control plane"))
+			return
+		}
 		listen := netJoinHostPort("127.0.0.1", int(row.Port))
 		var cmd *exec.Cmd
 		var waitResult chan error
@@ -175,6 +195,7 @@ func (s *Supervisor) runProcessLoop(ctx context.Context, row store.InstalledPlug
 				_ = cmd.Process.Kill()
 				healthErr = errors.Join(healthErr, <-waitResult)
 			}
+			s.flushPluginState(row.ID, stateDir, process.state)
 			if ctx.Err() != nil {
 				s.markStopped(row.ID, process)
 				s.signalReady(process, ctx.Err())
@@ -191,11 +212,14 @@ func (s *Supervisor) runProcessLoop(ctx context.Context, row store.InstalledPlug
 			backoff = nextBackoff(backoff, s.opts.RestartMax)
 			continue
 		}
-		_ = s.updateInstalledPluginStatus(context.Background(), row.ID, runningStatus, "")
+		_ = s.updateInstalledPluginStatus(context.Background(), row.ID, runningStatus, process.state.errorMessage())
 		process.healthy.Store(true)
 		s.signalReady(process, nil)
-		err = waitProcess(ctx, cmd, waitResult)
+		err = waitProcess(ctx, cmd, waitResult, process.snapshot, func() {
+			s.persistPluginState(ctx, row.ID, stateDir, process.state)
+		})
 		process.healthy.Store(false)
+		s.flushPluginState(row.ID, stateDir, process.state)
 		if ctx.Err() != nil {
 			s.markStopped(row.ID, process)
 			return
@@ -215,8 +239,14 @@ func (s *Supervisor) runProcessLoop(ctx context.Context, row store.InstalledPlug
 
 func (s *Supervisor) markStopped(id string, process *managedProcess) {
 	if !process.retired.Load() {
-		_ = s.updateInstalledPluginStatus(context.Background(), id, stoppedStatus, "")
+		_ = s.updateInstalledPluginStatus(context.Background(), id, stoppedStatus, process.state.errorMessage())
 	}
+}
+
+func (s *Supervisor) flushPluginState(id, dir string, state *pluginState) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s.persistPluginState(ctx, id, dir, state)
 }
 
 func (s *Supervisor) waitHealthy(ctx context.Context, port int, waitResult <-chan error) (bool, bool, error) {
@@ -254,15 +284,31 @@ func (s *Supervisor) waitHealthy(ctx context.Context, port int, waitResult <-cha
 	}
 }
 
-func waitProcess(ctx context.Context, cmd *exec.Cmd, waitResult <-chan error) error {
-	select {
-	case err := <-waitResult:
-		return err
-	case <-ctx.Done():
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
+func waitProcess(ctx context.Context, cmd *exec.Cmd, waitResult <-chan error, snapshot <-chan struct{}, persist func()) error {
+	for {
+		select {
+		case err := <-waitResult:
+			return err
+		case <-ctx.Done():
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			return <-waitResult
+		case <-snapshot:
+			persist()
 		}
-		return <-waitResult
+	}
+}
+
+func (s *Supervisor) requestPluginSnapshot(id string) {
+	s.mu.Lock()
+	process := s.running[id]
+	s.mu.Unlock()
+	if process != nil && process.healthy.Load() {
+		select {
+		case process.snapshot <- struct{}{}:
+		default:
+		}
 	}
 }
 

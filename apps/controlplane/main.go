@@ -370,7 +370,9 @@ func serve(ctx context.Context, cfg *serveCfg, logOut io.Writer) error {
 		elector := st.NewElector(0x7661726465637000 /* "vardecp\0" */, log)
 		recon.Leader = elector
 		pluginLeader = elector
-		go elector.Run(ctx)
+		electorCtx, stopElector := context.WithCancel(context.WithoutCancel(ctx))
+		defer stopElector()
+		go elector.Run(electorCtx)
 	}
 
 	if cfg.embeddedRelay != "" {
@@ -465,7 +467,16 @@ func serve(ctx context.Context, cfg *serveCfg, logOut io.Writer) error {
 
 	go recon.Run(ctx)
 	go recon.RunRetention(ctx)
-	go pluginSupervisor.Run(ctx)
+	pluginCtx, stopPlugins := context.WithCancel(ctx)
+	pluginsDone := make(chan struct{})
+	go func() {
+		defer close(pluginsDone)
+		pluginSupervisor.Run(pluginCtx)
+	}()
+	defer func() {
+		stopPlugins()
+		<-pluginsDone
+	}()
 	go srv.RunManagedServers(ctx)
 
 	errCh := make(chan error, 1)

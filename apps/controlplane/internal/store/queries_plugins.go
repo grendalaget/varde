@@ -122,6 +122,46 @@ func (s *Store) DeleteInstalledPlugin(ctx context.Context, id string) error {
 	return err
 }
 
+type InstalledPluginState struct {
+	PluginID      string `db:"plugin_id"`
+	SealedArchive string `db:"sealed_archive"`
+	Digest        string `db:"digest"`
+	UpdatedAt     int64  `db:"updated_at"`
+}
+
+func (s *Store) InstalledPluginState(ctx context.Context, id string) (*InstalledPluginState, error) {
+	var state InstalledPluginState
+	err := s.q().GetContext(ctx, &state, s.Rebind(`
+		SELECT * FROM installed_plugin_state WHERE plugin_id=?`), id)
+	if errors.Is(err, sql.ErrNoRows) || isMissingTable(err, "installed_plugin_state") {
+		return nil, ErrNotFound
+	}
+	return &state, err
+}
+
+func (s *Store) SetInstalledPluginState(ctx context.Context, state *InstalledPluginState) error {
+	_, err := s.q().ExecContext(ctx, s.Rebind(`
+		INSERT INTO installed_plugin_state (plugin_id, sealed_archive, digest, updated_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT (plugin_id) DO UPDATE SET
+			sealed_archive=excluded.sealed_archive, digest=excluded.digest, updated_at=excluded.updated_at
+		WHERE installed_plugin_state.digest <> excluded.digest`),
+		state.PluginID, state.SealedArchive, state.Digest, state.UpdatedAt)
+	return err
+}
+
+func (s *Store) DeleteInstalledPluginState(ctx context.Context, id string) error {
+	_, err := s.q().ExecContext(ctx, s.Rebind(`DELETE FROM installed_plugin_state WHERE plugin_id=?`), id)
+	return err
+}
+
+func (s *Store) UpdateInstalledPluginStateError(ctx context.Context, id, previous, message string) error {
+	_, err := s.q().ExecContext(ctx, s.Rebind(`
+		UPDATE installed_plugins SET error=?, updated_at=? WHERE id=? AND error=?`),
+		message, s.NowMs(), id, previous)
+	return err
+}
+
 func (s *Store) ServiceTokenByID(ctx context.Context, id string) (*ServiceToken, error) {
 	var token ServiceToken
 	err := s.q().GetContext(ctx, &token, s.Rebind(`SELECT * FROM service_tokens WHERE id=?`), id)

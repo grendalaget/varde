@@ -40,6 +40,77 @@ func TestInstalledPluginReadsTolerateMissingTable(t *testing.T) {
 	}
 }
 
+func TestInstalledPluginStateReadToleratesMissingTable(t *testing.T) {
+	s, err := Open("sqlite://"+t.TempDir()+"/t.db", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if _, err := s.DB.Exec(`DROP TABLE installed_plugin_state`); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := s.InstalledPluginState(context.Background(), "missing"); state != nil || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("InstalledPluginState(missing) = (%#v, %v), want (nil, ErrNotFound)", state, err)
+	}
+}
+
+func TestInstalledPluginState(t *testing.T) {
+	for name, s := range testStores(t) {
+		t.Run(name, func(t *testing.T) {
+			defer func() { _ = s.Close() }()
+			ctx := context.Background()
+			now := s.NowMs()
+			token := &ServiceToken{
+				ID: "st_plugin_state", Name: "plugin-state", TokenHash: "hash-plugin-state",
+				ScopesJSON: `["members"]`, CreatedAt: now,
+			}
+			plugin := &InstalledPlugin{
+				ID: "state-plugin", Version: "1", SealedSecret: "sealed", Port: 7310,
+				Status: "running", InstalledAt: now, UpdatedAt: now,
+			}
+			if err := s.CreatePluginInstall(ctx, token, plugin); err != nil {
+				t.Fatal(err)
+			}
+			assertMissing := func() {
+				t.Helper()
+				if got, err := s.InstalledPluginState(ctx, plugin.ID); got != nil || !errors.Is(err, ErrNotFound) {
+					t.Fatalf("state = (%+v, %v), want (nil, ErrNotFound)", got, err)
+				}
+			}
+			assertMissing()
+			save := func(state InstalledPluginState) {
+				t.Helper()
+				if err := s.SetInstalledPluginState(ctx, &state); err != nil {
+					t.Fatal(err)
+				}
+			}
+			assertState := func(want InstalledPluginState) {
+				t.Helper()
+				if got, err := s.InstalledPluginState(ctx, plugin.ID); err != nil || *got != want {
+					t.Fatalf("state = (%+v, %v), want %+v", got, err, want)
+				}
+			}
+			first := InstalledPluginState{PluginID: plugin.ID, SealedArchive: "first", Digest: "a", UpdatedAt: now}
+			save(first)
+			assertState(first)
+			save(InstalledPluginState{PluginID: plugin.ID, SealedArchive: "re-sealed", Digest: "a", UpdatedAt: now + 1})
+			assertState(first)
+			next := InstalledPluginState{PluginID: plugin.ID, SealedArchive: "next", Digest: "b", UpdatedAt: now + 2}
+			save(next)
+			assertState(next)
+			if err := s.DeleteInstalledPluginState(ctx, plugin.ID); err != nil {
+				t.Fatal(err)
+			}
+			assertMissing()
+			save(next)
+			if err := s.DeleteInstalledPlugin(ctx, plugin.ID); err != nil {
+				t.Fatal(err)
+			}
+			assertMissing()
+		})
+	}
+}
+
 func TestInstalledPluginCredentialsAndTokenReuse(t *testing.T) {
 	for name, s := range testStores(t) {
 		t.Run(name, func(t *testing.T) {

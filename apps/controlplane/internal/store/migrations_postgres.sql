@@ -117,6 +117,13 @@ CREATE TABLE IF NOT EXISTS installed_plugins (
     updated_at        BIGINT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS installed_plugin_state (
+    plugin_id      TEXT PRIMARY KEY REFERENCES installed_plugins(id) ON DELETE CASCADE,
+    sealed_archive TEXT NOT NULL,
+    digest         TEXT NOT NULL,
+    updated_at     BIGINT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS device_links (
     user_code        TEXT PRIMARY KEY,
     device_code_hash TEXT NOT NULL UNIQUE,
