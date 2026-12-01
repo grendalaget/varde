@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 
 	"github.com/grendalaget/varde/apps/controlplane/internal/store"
 )
@@ -28,6 +29,7 @@ var errPluginStateTooLarge = errors.New("plugin state exceeds the 8 MiB snapshot
 
 type pluginState struct {
 	digest        string
+	generation    int64
 	oversized     bool
 	markerPending bool
 	needsRestore  bool
@@ -44,19 +46,19 @@ func (s *Supervisor) restorePluginState(ctx context.Context, id, dir string) (*p
 	if err != nil {
 		return nil, fmt.Errorf("load snapshot: %w", err)
 	}
+	local, localErr := snapshotPluginState(dir)
+	if localErr == nil && pluginStateDigest(local) == saved.Digest {
+		return syncedPluginState(dir, saved)
+	}
 	marker, err := os.ReadFile(dir + ".synced")
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("read plugin state marker: %w", err)
 	}
-	if string(marker) == saved.Digest {
-		return &pluginState{digest: saved.Digest}, nil
+	if string(marker) == strconv.FormatInt(saved.Generation, 10) {
+		return &pluginState{digest: saved.Digest, generation: saved.Generation}, nil
 	}
-	local, err := snapshotPluginState(dir)
-	if err != nil && !errors.Is(err, errPluginStateTooLarge) {
-		return nil, fmt.Errorf("inspect local state: %w", err)
-	}
-	if err == nil && pluginStateDigest(local) == saved.Digest {
-		return syncedPluginState(dir, saved.Digest)
+	if localErr != nil && !errors.Is(localErr, errPluginStateTooLarge) {
+		return nil, fmt.Errorf("inspect local state: %w", localErr)
 	}
 	sealed, err := s.opts.Secrets.Open(saved.SealedArchive, pluginStateAAD+id)
 	if err != nil {
@@ -72,23 +74,23 @@ func (s *Supervisor) restorePluginState(ctx context.Context, id, dir string) (*p
 	if err := replacePluginState(dir, archive, saved.Digest); err != nil {
 		return nil, err
 	}
-	return syncedPluginState(dir, saved.Digest)
+	return syncedPluginState(dir, saved)
 }
 
-func syncedPluginState(dir, digest string) (*pluginState, error) {
-	if err := writePluginStateMarker(dir, digest); err != nil {
+func syncedPluginState(dir string, saved *store.InstalledPluginState) (*pluginState, error) {
+	if err := writePluginStateMarker(dir, saved.Generation); err != nil {
 		return nil, fmt.Errorf("record restored plugin state: %w", err)
 	}
-	return &pluginState{digest: digest}, nil
+	return &pluginState{digest: saved.Digest, generation: saved.Generation}, nil
 }
 
-func writePluginStateMarker(dir, digest string) error {
+func writePluginStateMarker(dir string, generation int64) error {
 	temp, err := os.CreateTemp(filepath.Dir(dir), ".state-sync-")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = os.Remove(temp.Name()) }()
-	_, writeErr := temp.WriteString(digest)
+	_, writeErr := temp.WriteString(strconv.FormatInt(generation, 10))
 	if err := errors.Join(writeErr, temp.Close()); err != nil {
 		return err
 	}
@@ -117,9 +119,10 @@ func (s *Supervisor) persistPluginState(ctx context.Context, id, dir string, sta
 	}
 	digest := pluginStateDigest(raw)
 	if digest != state.digest {
-		if err := s.savePluginState(ctx, id, state.digest, digest, raw); err != nil {
+		if err := s.savePluginState(ctx, id, digest, raw, state.generation); err != nil {
 			if errors.Is(err, store.ErrConflict) {
 				state.digest = ""
+				state.generation = 0
 				state.markerPending = false
 				state.needsRestore = true
 				err = fmt.Errorf("snapshot changed since last sync: %w", err)
@@ -128,10 +131,11 @@ func (s *Supervisor) persistPluginState(ctx context.Context, id, dir string, sta
 			return
 		}
 		state.digest = digest
+		state.generation++
 		state.markerPending = true
 	}
 	if state.markerPending {
-		if err := writePluginStateMarker(dir, state.digest); err != nil {
+		if err := writePluginStateMarker(dir, state.generation); err != nil {
 			s.opts.Log.Error("record saved plugin state", "plugin", id, "error", err)
 		} else {
 			state.markerPending = false
@@ -153,7 +157,7 @@ func (state *pluginState) errorMessage() string {
 	return ""
 }
 
-func (s *Supervisor) savePluginState(ctx context.Context, id, expectedDigest, digest string, raw []byte) error {
+func (s *Supervisor) savePluginState(ctx context.Context, id, digest string, raw []byte, expectedGeneration int64) error {
 	var compressed bytes.Buffer
 	zw := gzip.NewWriter(&compressed)
 	if _, err := zw.Write(raw); err != nil {
@@ -171,7 +175,7 @@ func (s *Supervisor) savePluginState(ctx context.Context, id, expectedDigest, di
 	}
 	return s.opts.Store.SetInstalledPluginState(ctx, &store.InstalledPluginState{
 		PluginID: id, SealedArchive: sealed, Digest: digest, UpdatedAt: s.opts.Store.NowMs(),
-	}, expectedDigest)
+	}, expectedGeneration)
 }
 
 type pluginStateBuffer struct {

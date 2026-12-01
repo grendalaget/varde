@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -162,8 +163,8 @@ func TestPluginStateReplicatesAcrossLeaders(t *testing.T) {
 	if got := readState(); got != snapshot {
 		t.Fatal("unchanged snapshot was rewritten after a modification time change")
 	}
-	if marker, err := os.ReadFile(filepath.Join(first.pluginDir(id), "state.synced")); err != nil || string(marker) != snapshot.Digest {
-		t.Fatalf("saved state marker = %q, error = %v, want %s", marker, err, snapshot.Digest)
+	if marker, err := os.ReadFile(filepath.Join(first.pluginDir(id), "state.synced")); err != nil || string(marker) != strconv.FormatInt(snapshot.Generation, 10) {
+		t.Fatalf("saved state marker = %q, error = %v, want %d", marker, err, snapshot.Generation)
 	}
 	firstLeader.value.Store(false)
 
@@ -237,20 +238,33 @@ func TestPluginStateReplicatesAcrossLeaders(t *testing.T) {
 	if promotedSnapshot.Digest == snapshot.Digest {
 		t.Fatal("shutdown did not flush the promoted plugin's changed state")
 	}
+	if err := os.WriteFile(restored, data, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(secondState, "starts"), []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	second.persistPluginState(ctx, id, secondState, &pluginState{
+		digest: promotedSnapshot.Digest, generation: promotedSnapshot.Generation,
+	})
+	repeated := readState()
+	if repeated.Digest != snapshot.Digest || repeated.Generation <= promotedSnapshot.Generation {
+		t.Fatal("second leader did not save the original bytes as a new generation")
+	}
 	secondLeader.value.Store(false)
 	firstLeader.value.Store(true)
 	if err := os.WriteFile(groups, []byte("former leader's changes"), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	oldState := &pluginState{digest: snapshot.Digest}
+	oldState := &pluginState{digest: snapshot.Digest, generation: snapshot.Generation}
 	first.persistPluginState(ctx, id, filepath.Dir(firstState), oldState)
-	if got := readState(); got != promotedSnapshot || !oldState.needsRestore || oldState.digest != "" {
-		t.Fatal("stale save changed the other leader's snapshot or retained the stale digest")
+	if got := readState(); got != repeated || !oldState.needsRestore || oldState.generation != 0 {
+		t.Fatal("stale save changed the other leader's snapshot or retained the stale generation")
 	}
 	if err := first.startInstalled(installed, true); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := os.ReadFile(groups); err != nil || !bytes.Equal(got, newer) {
+	if got, err := os.ReadFile(groups); err != nil || !bytes.Equal(got, data) {
 		t.Fatalf("former leader did not restore the winning snapshot: %q, %v", got, err)
 	}
 }

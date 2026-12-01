@@ -78,16 +78,16 @@ func TestInstalledPluginState(t *testing.T) {
 				}
 			}
 			assertMissing()
-			save := func(state InstalledPluginState, expected string) {
+			save := func(state InstalledPluginState, expected int64) {
 				t.Helper()
 				if err := s.SetInstalledPluginState(ctx, &state, expected); err != nil {
 					t.Fatal(err)
 				}
 			}
-			assertConflict := func(state InstalledPluginState, expected string) {
+			assertConflict := func(state InstalledPluginState, expected int64) {
 				t.Helper()
 				if err := s.SetInstalledPluginState(ctx, &state, expected); !errors.Is(err, ErrConflict) {
-					t.Fatalf("set state with expected digest %q: %v, want ErrConflict", expected, err)
+					t.Fatalf("set state with expected generation %d: %v, want ErrConflict", expected, err)
 				}
 			}
 			assertState := func(want InstalledPluginState) {
@@ -96,22 +96,27 @@ func TestInstalledPluginState(t *testing.T) {
 					t.Fatalf("state = (%+v, %v), want %+v", got, err, want)
 				}
 			}
-			first := InstalledPluginState{PluginID: plugin.ID, SealedArchive: "first", Digest: "a", UpdatedAt: now}
-			assertConflict(first, "missing")
+			first := InstalledPluginState{PluginID: plugin.ID, SealedArchive: "first", Digest: "a", Generation: 1, UpdatedAt: now}
+			assertConflict(first, 1)
 			assertMissing()
-			save(first, "")
+			save(first, 0)
 			assertState(first)
-			assertConflict(InstalledPluginState{PluginID: plugin.ID, SealedArchive: "re-sealed", Digest: "a", UpdatedAt: now + 1}, "")
+			assertConflict(InstalledPluginState{PluginID: plugin.ID, SealedArchive: "re-sealed", Digest: "a", UpdatedAt: now + 1}, 0)
 			assertState(first)
-			next := InstalledPluginState{PluginID: plugin.ID, SealedArchive: "next", Digest: "b", UpdatedAt: now + 2}
-			save(next, first.Digest)
-			assertConflict(first, first.Digest)
+			next := InstalledPluginState{PluginID: plugin.ID, SealedArchive: "next", Digest: "b", Generation: 2, UpdatedAt: now + 2}
+			save(next, first.Generation)
+			assertConflict(first, first.Generation)
 			assertState(next)
+			back := first
+			back.Generation = 3
+			save(back, next.Generation)
+			assertConflict(next, first.Generation)
+			assertState(back)
 			if err := s.DeleteInstalledPluginState(ctx, plugin.ID); err != nil {
 				t.Fatal(err)
 			}
 			assertMissing()
-			save(next, "")
+			save(next, 0)
 			if err := s.DeleteInstalledPlugin(ctx, plugin.ID); err != nil {
 				t.Fatal(err)
 			}

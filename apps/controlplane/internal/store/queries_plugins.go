@@ -126,6 +126,7 @@ type InstalledPluginState struct {
 	PluginID      string `db:"plugin_id"`
 	SealedArchive string `db:"sealed_archive"`
 	Digest        string `db:"digest"`
+	Generation    int64  `db:"generation"`
 	UpdatedAt     int64  `db:"updated_at"`
 }
 
@@ -139,19 +140,19 @@ func (s *Store) InstalledPluginState(ctx context.Context, id string) (*Installed
 	return &state, err
 }
 
-func (s *Store) SetInstalledPluginState(ctx context.Context, state *InstalledPluginState, expectedDigest string) error {
+func (s *Store) SetInstalledPluginState(ctx context.Context, state *InstalledPluginState, expectedGeneration int64) error {
 	var result sql.Result
 	var err error
-	if expectedDigest == "" {
+	if expectedGeneration == 0 {
 		result, err = s.q().ExecContext(ctx, s.Rebind(`
-			INSERT INTO installed_plugin_state (plugin_id, sealed_archive, digest, updated_at)
-			VALUES (?, ?, ?, ?) ON CONFLICT (plugin_id) DO NOTHING`),
+			INSERT INTO installed_plugin_state (plugin_id, sealed_archive, digest, generation, updated_at)
+			VALUES (?, ?, ?, 1, ?) ON CONFLICT (plugin_id) DO NOTHING`),
 			state.PluginID, state.SealedArchive, state.Digest, state.UpdatedAt)
 	} else {
 		result, err = s.q().ExecContext(ctx, s.Rebind(`
-			UPDATE installed_plugin_state SET sealed_archive=?, digest=?, updated_at=?
-			WHERE plugin_id=? AND digest=?`),
-			state.SealedArchive, state.Digest, state.UpdatedAt, state.PluginID, expectedDigest)
+			UPDATE installed_plugin_state SET sealed_archive=?, digest=?, generation=generation+1, updated_at=?
+			WHERE plugin_id=? AND generation=?`),
+			state.SealedArchive, state.Digest, state.UpdatedAt, state.PluginID, expectedGeneration)
 	}
 	if err != nil {
 		return err

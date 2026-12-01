@@ -121,6 +121,7 @@ CREATE TABLE IF NOT EXISTS installed_plugin_state (
     plugin_id      TEXT PRIMARY KEY REFERENCES installed_plugins(id) ON DELETE CASCADE,
     sealed_archive TEXT NOT NULL,
     digest         TEXT NOT NULL,
+    generation     BIGINT NOT NULL,
     updated_at     BIGINT NOT NULL
 );
 
