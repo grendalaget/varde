@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use cp_api::{AgentSnapshot, ExecutionDirective};
 use executor_api::{Executor, LocalPathError, OutputStream, ProcessHandle};
+use executor_native::WindowsLaunchDenial;
 use game_driver_api::{
     ArchiveKind, DeploymentSpec, DriverContext, FetchSpec, GameDriver, GameHealth, PortBinding,
     PortSpec, PreparedAddon, RuntimeProvider, SnapshotBarrier,
@@ -363,14 +364,31 @@ fn startup_diagnostic(error: &anyhow::Error) -> Option<cp_api::LogLine> {
     let boxed = error
         .downcast_ref::<executor_api::DynError>()
         .map(|cause| cause.as_ref() as &(dyn std::error::Error + 'static));
-    let path = boxed.into_iter().chain(error.chain()).find_map(|cause| {
-        cause.downcast_ref::<LocalPathError>().or_else(|| {
-            cause
-                .downcast_ref::<std::io::Error>()?
-                .get_ref()?
-                .downcast_ref::<LocalPathError>()
+    let (detail, path) = boxed
+        .into_iter()
+        .chain(error.chain())
+        .find_map(|cause| {
+            if let Some(denial) = cause.downcast_ref::<WindowsLaunchDenial>() {
+                let (detail, error) = match denial {
+                    WindowsLaunchDenial::Spawn(error) => {
+                        ("Windows denied starting cs2.exe (os error 5)", error)
+                    }
+                    WindowsLaunchDenial::AssignJob(error) => (
+                        "Windows denied attaching cs2.exe to Varde's job object (os error 5)",
+                        error,
+                    ),
+                };
+                return Some((detail, Some(error)));
+            }
+            let path = cause.downcast_ref::<LocalPathError>().or_else(|| {
+                cause
+                    .downcast_ref::<std::io::Error>()?
+                    .get_ref()?
+                    .downcast_ref::<LocalPathError>()
+            })?;
+            Some((detail, Some(path)))
         })
-    });
+        .unwrap_or((detail, None));
     let location = path.map_or_else(String::new, |error| {
         format!(
             " at {}",
@@ -2011,6 +2029,36 @@ mod requires_stop_tests {
             assert!(line.line.contains(path.to_str().unwrap()), "{}", line.line);
             assert!(line.line.contains("os error 5"));
             assert!(!line.line.contains("secret"));
+        }
+    }
+
+    #[test]
+    fn cs2_startup_log_distinguishes_native_windows_launch_denials() {
+        let path = std::path::Path::new(r"\\?\C:\Program Files (x86)\Steam\game\bin\win64\cs2.exe");
+        let launch_error = |operation| {
+            LocalPathError::new(operation, path, "private operation detail (os error 5)")
+        };
+        let cases = [
+            (
+                WindowsLaunchDenial::Spawn(launch_error("private spawn context")),
+                "Windows denied starting cs2.exe (os error 5)",
+            ),
+            (
+                WindowsLaunchDenial::AssignJob(launch_error("private job context")),
+                "Windows denied attaching cs2.exe to Varde's job object (os error 5)",
+            ),
+        ];
+        for (denial, detail) in cases {
+            let error = dyn_err(denial.into()).context(StartupStage("launch server"));
+            let line = startup_diagnostic(&error).unwrap();
+            assert_eq!(line.stream, "agent");
+            assert_eq!(
+                line.line,
+                format!(
+                    "CS2 startup — launch server: {detail} at {}. See the execution status or the local Varde agent logs for details.",
+                    path.display()
+                )
+            );
         }
     }
 

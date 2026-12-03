@@ -5,10 +5,10 @@
 //! Never a shell.
 
 use std::collections::VecDeque;
-use std::io;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::{fmt, io};
 
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +23,35 @@ use tokio::sync::{broadcast, watch, Mutex as AsyncMutex};
 static HIDDEN_CONSOLE_ALLOCATED: AtomicBool = AtomicBool::new(false);
 
 pub struct NativeExecutor;
+
+#[derive(Debug)]
+pub enum WindowsLaunchDenial {
+    Spawn(LocalPathError),
+    AssignJob(LocalPathError),
+}
+
+impl fmt::Display for WindowsLaunchDenial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Spawn(error) | Self::AssignJob(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for WindowsLaunchDenial {}
+
+fn launch_error(
+    error: &io::Error,
+    path_error: LocalPathError,
+    denial: fn(LocalPathError) -> WindowsLaunchDenial,
+) -> DynError {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    if cfg!(windows) && error.raw_os_error() == Some(ERROR_ACCESS_DENIED) {
+        denial(path_error).into()
+    } else {
+        path_error.into()
+    }
+}
 
 #[async_trait]
 impl Executor for NativeExecutor {
@@ -99,11 +128,12 @@ impl NativeHandle {
             .kill_on_drop(true);
 
         let mut child = cmd.spawn().map_err(|e| {
-            LocalPathError::new(
+            let path_error = LocalPathError::new(
                 format!("spawn from working directory {}:", spec.cwd.display()),
                 &spec.program,
-                e,
-            )
+                &e,
+            );
+            launch_error(&e, path_error, WindowsLaunchDenial::Spawn)
         })?;
         let pid = child.id().unwrap_or(0);
 
@@ -143,9 +173,14 @@ impl NativeHandle {
         #[cfg(windows)]
         let job = {
             let job = Job::new().map_err(|e| LocalPathError::new("job for", &spec.program, e))?;
-            // assign via raw handle while we still have the Child
-            job.assign(&child)
-                .map_err(|e| LocalPathError::new("job for", &spec.program, e))?;
+            job.assign(&child).map_err(|e| {
+                let path_error = LocalPathError::new(
+                    "job for",
+                    &spec.program,
+                    format_args!("AssignProcessToJobObject: {e}"),
+                );
+                launch_error(&e, path_error, WindowsLaunchDenial::AssignJob)
+            })?;
             Arc::new(job)
         };
 
@@ -389,7 +424,8 @@ impl ChildJob {
         let job = Job::new()?;
         cmd.kill_on_drop(true);
         let child = cmd.spawn()?;
-        job.assign(&child)?;
+        job.assign(&child)
+            .map_err(|e| format!("AssignProcessToJobObject: {e}"))?;
         Ok((child, Self { _job: job }))
     }
 }
@@ -482,26 +518,17 @@ impl Job {
         }
     }
 
-    fn assign(&self, child: &Child) -> Result<()> {
+    fn assign(&self, child: &Child) -> io::Result<()> {
         use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
-        use windows_sys::Win32::System::Threading::*;
-        unsafe {
-            // SAFETY: the process handle is opened for a live child and
-            // closed on every path before returning.
-            let proc = OpenProcess(PROCESS_ALL_ACCESS, 0, child.id().unwrap_or(0));
-            if proc.is_null() {
-                return Err(
-                    format!("OpenProcess for Job Object: {}", io::Error::last_os_error()).into(),
-                );
-            }
-            let ok = AssignProcessToJobObject(self.0, proc);
-            let error = (ok == 0).then(io::Error::last_os_error);
-            windows_sys::Win32::Foundation::CloseHandle(proc);
-            if let Some(error) = error {
-                return Err(format!("AssignProcessToJobObject: {error}").into());
-            }
-            Ok(())
+
+        let process = child
+            .raw_handle()
+            .ok_or_else(|| io::Error::other("child has no process handle"))?;
+        // SAFETY: the job and child both keep their handles live for the call.
+        if unsafe { AssignProcessToJobObject(self.0, process) } == 0 {
+            return Err(io::Error::last_os_error());
         }
+        Ok(())
     }
 
     fn terminate_job(&self) -> Result<()> {
